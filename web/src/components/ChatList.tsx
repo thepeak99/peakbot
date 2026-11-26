@@ -57,6 +57,19 @@ export interface ChatListProps {
 // Stable empty list: a fresh `[]` default would break the `machines` memo.
 const NO_CLOUD_DEVICES: readonly Device[] = [];
 
+// The decorative Shifu mark + "Chats" title shared by both header branches
+// (single-machine and multi-machine grid). One definition, two usages.
+const CHATS_HEADING = (
+  <div className="flex min-w-0 items-center gap-2">
+    <img
+      src="/logo_shifu.png"
+      alt=""
+      className="h-6 w-6 shrink-0 rounded-sm"
+    />
+    <h1 className="min-w-0 truncate text-[26px] font-bold tracking-[-0.02em]">Chats</h1>
+  </div>
+);
+
 export function ChatList({
   conversations,
   catalog,
@@ -204,9 +217,13 @@ export function ChatList({
           remaps them for the light theme. */}
       <header className="shrink-0 px-4 pt-[env(safe-area-inset-top)]">
         {machineUi ? (
-          // 3-column grid: title left, machine pill centred, actions right.
-          <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 pb-2.5 pt-3.5">
-            <h1 className="min-w-0 truncate text-[26px] font-bold tracking-[-0.02em]">Chats</h1>
+          // 3-column grid: title left, machine pill in the flexible middle,
+          // actions right. The outer cells are content-sized, so the Shifu
+          // mark and the "Chats" title never shrink; the middle (pill) cell
+          // is the one that absorbs a shortage by truncating its label — a
+          // long machine name is the only thing this row may give up.
+          <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 pb-2.5 pt-3.5">
+            {CHATS_HEADING}
             <MachinePill
               label={filter.kind === "all" ? "All machines" : (selectedMachine?.name ?? "")}
               online={filter.kind === "all" ? true : (selectedMachine?.online ?? false)}
@@ -216,7 +233,7 @@ export function ChatList({
           </div>
         ) : (
           <div className="flex items-center gap-2 pb-2.5 pt-3.5">
-            <h1 className="text-[26px] font-bold tracking-[-0.02em]">Chats</h1>
+            {CHATS_HEADING}
             <div className="ml-auto flex shrink-0 items-center gap-0.5">{headerActions}</div>
           </div>
         )}
@@ -587,7 +604,10 @@ function MachinePill({
       data-testid="machine-pill"
       aria-label="Choose machine"
       onClick={onOpen}
-      className="flex h-[34px] max-w-[45vw] cursor-pointer items-center gap-[7px] rounded-full border border-zinc-800 bg-zinc-900 px-3 text-[13px] font-medium text-zinc-300 transition-colors hover:border-zinc-700"
+      // The cell is flexible (minmax(0,1fr)); keep the pill at its natural
+      // width, centred inside it, and capped by the cell so a squeezed row
+      // truncates the label instead of overlapping its neighbours.
+      className="flex h-[34px] max-w-[min(45vw,100%)] cursor-pointer items-center justify-self-center gap-[7px] rounded-full border border-zinc-800 bg-zinc-900 px-3 text-[13px] font-medium text-zinc-300 transition-colors hover:border-zinc-700"
     >
       <Dot online={online} testid="machine-pill-dot" />
       <span className="truncate">{label}</span>

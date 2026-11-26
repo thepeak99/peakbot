@@ -220,15 +220,30 @@ describe("ChatList machines — M1: one machine ⇒ no pill, no tags", () => {
 // ─── M2: the pill and the 3-column header ─────────────────────────────────
 
 describe("ChatList machines — M2: the centred pill", () => {
-  it("three machines: a 'All machines' pill in the middle of a 1fr_auto_1fr grid", async () => {
+  it("three machines: an 'All machines' pill in the middle of a 3-column grid", async () => {
     const el = await render();
     const p = pill(el);
     expect(p, "the pill renders with ≥ 2 machines").not.toBeNull();
     expect(p!.getAttribute("aria-label")).toBe("Choose machine");
     expect(p!.textContent).toContain("All machines");
     const grid = p!.parentElement!;
-    expect(grid.className, "the header row is a 3-column grid").toContain("grid-cols-[1fr_auto_1fr]");
+    // auto-minmax(0,1fr)-auto: title and actions are content-sized; the pill's
+    // flexible middle cell absorbs a row shortage by truncating its label.
+    expect(grid.className, "the header row is a 3-column grid").toContain("grid-cols-[auto_minmax(0,1fr)_auto]");
     expect(Array.from(grid.children).indexOf(p!), "the pill is the middle cell").toBe(1);
+
+    // The grid must still be exactly 3 cells (title cell, pill, right cell);
+    // the Shifu mark moves into the title cell, not added as a fourth child.
+    expect(grid.children.length, "the grid has exactly 3 cells").toBe(3);
+
+    // The first cell contains the Shifu img as its first element and its h1 says Chats.
+    const titleCell = grid.children[0];
+    const logo = titleCell.querySelector('img[src="/logo_shifu.png"]');
+    expect(logo, "the title cell contains the Shifu mark").not.toBeNull();
+    expect(titleCell.firstElementChild === logo, "the Shifu mark is the title cell's first element").toBe(true);
+    const h1 = titleCell.querySelector("h1");
+    expect(h1, "the title cell contains an h1").not.toBeNull();
+    expect(h1!.textContent, "the h1 reads Chats").toBe("Chats");
   });
 
   it("the pill dot is green while every machine is online", async () => {

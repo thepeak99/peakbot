@@ -160,15 +160,32 @@ const REL_TIME = "(just now|\\d+[mh] ago|Yesterday|\\d{1,2} [A-Z][a-z]{2}( \\d{4
 // ─── root / header / title / logo ──────────────────────────────────────────
 
 describe("ChatList — root and header", () => {
-  it("renders the chat-list section with the Chats title and no logo (A3)", async () => {
+  // Reverses A3 (logo in Conversation header): the decorative mark moved to
+  // the ChatList header, sitting beside the Chats title.
+  it("renders the chat-list section with the Chats title and the Shifu mark", async () => {
     const el = await render();
     // Design §4.1 lists both on one row; read as one <section> carrying both.
     const list = el.querySelector('section[aria-label="Chats"][data-testid="chat-list"]');
     expect(list, "the root must render").not.toBeNull();
     expect(el.querySelector("h1")!.textContent).toBe("Chats");
-    // Batch 2 (A3): the logo is decoration and not on the keep list; the
-    // mock has none.
-    expect(el.querySelector('img[src="/logo_shifu.png"]')).toBeNull();
+
+    // Exactly one logo in the list; decorative, fixed size.
+    const logos = el.querySelectorAll('img[src="/logo_shifu.png"]');
+    expect(logos, "exactly one Shifu mark in the chat list").toHaveLength(1);
+    const logo = logos[0];
+    expect(logo.getAttribute("alt"), "the mark is decorative").toBe("");
+    expect(logo.classList.contains("h-6"), "mark height is h-6").toBe(true);
+    expect(logo.classList.contains("w-6"), "mark width is w-6").toBe(true);
+
+    // The logo and the h1 share a parent; logo is the parent's first element;
+    // h1 immediately follows the logo; no img inside the h1.
+    const h1 = el.querySelector("h1")!;
+    expect(logo.parentElement, "logo has a parent").not.toBeNull();
+    expect(h1.parentElement, "h1 has a parent").not.toBeNull();
+    expect(logo.parentElement === h1.parentElement, "logo and h1 share a parent").toBe(true);
+    expect(h1.parentElement!.firstElementChild === logo, "logo is the parent's first element").toBe(true);
+    expect(logo.nextElementSibling === h1, "h1 immediately follows the logo").toBe(true);
+    expect(h1.querySelector("img"), "no img inside the h1").toBeNull();
   });
 
   // keep-R (A4, user decision 1): the theme button and the connection dot
