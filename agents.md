@@ -122,6 +122,15 @@ Keep the field's name and description free of thought/reasoning wording: some mo
 
 `doc_index`/`doc_search` share one `VectorStore`: a `ruvector-core` `VectorDB` (HNSW + redb) behind `Arc`, plus an `EmbeddingsClient` hitting any OpenAI-compatible `/v1/embeddings` endpoint. The DB is created **lazily on first write** — enabling `vector_db:` touches no disk until the first chunk is indexed. Sync DB ops run under `spawn_blocking`. Chunk size (1000 chars), overlap (200), Cosine distance, and default `k` (5) are constants, not config.
 
+### Using `doc_search` for code navigation
+
+The semantic index lives in `.peakbot/vectors.db` and is **local and git-ignored** — never commit it; every checkout builds its own.
+
+- **Start with `doc_search` for concept/behaviour questions** — "how does X work", "where is Y handled", "find the code that does Z". It matches across files by meaning, so it beats broad manual grepping and directory listing when you don't yet know the identifier or the file.
+- **Follow hits with a targeted `file_read`** — hits are pointers, not truth; the source is authoritative, so read the located code before acting on it. Exact-identifier searches (`grep`/`find` for a known name) are still the right tool.
+- **Re-run `doc_index` after changing indexed source** — index each changed file, or its directory with `recursive: true`, so the local DB tracks your edits and later searches stay current.
+- **Index first-party source only** — skip dependencies (`vendor/`, `node_modules/`), generated files, and build artifacts (`target/`, `web/dist/`); they add noise and indexing churn.
+
 ## Error Handling
 
 - **Tool errors** → returned to the model as tool results; it self-corrects.
