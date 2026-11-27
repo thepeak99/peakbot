@@ -16,18 +16,26 @@ use std::path::{Path as FsPath, PathBuf};
 use std::time::SystemTime;
 
 /// GET /images/{id} — serve bytes from the content-addressed image cache.
+/// Unknown, unreadable, and empty images all return 404 with
+/// `Cache-Control: no-store` so the browser never caches a broken image.
 pub(crate) async fn image_handler(Path(id): Path<String>) -> Response {
     // `path_for` is the whole security boundary (grammar check before any
     // join); this handler owns zero path logic of its own.
     let path = match image_cache::path_for(&id) {
         Some(path) => path,
-        None => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        None => return not_found().into_response(),
     };
     // One 404 for both "no such id" and "read failed" — no existence oracle.
     let bytes = match tokio::fs::read(path).await {
         Ok(bytes) => bytes,
-        Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(_) => return not_found().into_response(),
     };
+
+    // Empty body (should not happen after path_for rejects 0-byte files, but
+    // be robust) — return 404 with no-store rather than a 200 with no body.
+    if bytes.is_empty() {
+        return not_found().into_response();
+    }
 
     let len = bytes.len();
     let mut resp = Response::new(bytes.into());
@@ -42,6 +50,16 @@ pub(crate) async fn image_handler(Path(id): Path<String>) -> Response {
     );
     resp.headers_mut()
         .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    resp
+}
+
+/// Unified 404 response for missing, unreadable, and empty images — includes
+/// `Cache-Control: no-store` so the browser never caches a broken image.
+fn not_found() -> Response {
+    let mut resp = Response::new("not found".into());
+    *resp.status_mut() = StatusCode::NOT_FOUND;
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     resp
 }
 
@@ -153,8 +171,10 @@ impl ImageLinks {
             crate::image_cache::spill(&loaded.bytes, loaded.media_type, &loaded.display_name)
         });
 
+        // Don't memoize a failed load/spill: a transient failure must retry later.
         let entry = match stamp {
             None => Entry::Absent,
+            Some(_) if image.is_none() => return None,
             Some(st) => Entry::Present {
                 stamp: st,
                 image: image.clone(),
@@ -479,6 +499,18 @@ mod tests {
     impl Drop for RemoveOnDrop {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Restores read permissions on drop so a failing assertion (or unwind)
+    /// cannot leave a chmod-000 file that breaks TempDir cleanup.
+    #[cfg(unix)]
+    struct PermRestore(PathBuf);
+    #[cfg(unix)]
+    impl Drop for PermRestore {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
         }
     }
 
@@ -976,6 +1008,150 @@ mod tests {
         let before = state_with(messages.clone());
         let after = ImageLinks::default().rewrite(state_with(messages), &PathBuf::from("/tmp"));
         assert_messages_equal(&before.chat.messages, &after.chat.messages);
+    }
+
+    // -- regression: zero-byte cache entry handling ---------------------
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn images_route_404s_on_a_zero_byte_cache_entry() {
+        // Historical bug: a 0-byte cache entry was served as 200 image/png with
+        // Content-Length 0 and a one-year immutable Cache-Control header, so the
+        // browser cached the empty body. The route must return 404 instead.
+        // Unique bytes for the poisoned id so parallel tests cannot collide.
+        let id = format!("{}.png", sha256_hex(&unique_bytes("zero-byte-route")));
+        let cache_path = crate::image_cache::dir().join(&id);
+        // Remove the poisoned entry even if an assertion below panics (RED).
+        let _guard = RemoveOnDrop(cache_path.clone());
+
+        // Plant a zero-byte file.
+        std::fs::write(&cache_path, b"").expect("write 0-byte file");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let resp = rt.block_on(super::image_handler(axum::extract::Path(id.clone())));
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "a 0-byte cache entry must yield 404, not 200 with an empty body"
+        );
+    }
+
+    #[test]
+    fn images_route_serves_full_bytes_after_the_entry_is_repaired() {
+        // After a cache entry is repaired (correct bytes written), the route
+        // must serve 200 with the exact full bytes and the immutable header.
+        let payload = unique_bytes("repair-serve");
+        let id = format!("{}.png", sha256_hex(&payload));
+        let cache_path = crate::image_cache::dir().join(&id);
+        // Remove the entry even if an assertion below panics (RED).
+        let _guard = RemoveOnDrop(cache_path.clone());
+
+        // First, plant a poisoned 0-byte entry.
+        std::fs::write(&cache_path, b"").expect("write 0-byte file");
+
+        // Repair by spilling the correct content.
+        crate::image_cache::spill(&payload, ImageMediaType::PNG, "repaired.png")
+            .expect("spill must repair");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let resp = rt.block_on(super::image_handler(axum::extract::Path(id.clone())));
+        assert_eq!(
+            resp.status(),
+            axum::http::StatusCode::OK,
+            "after repair, the route must return 200"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "image/png"
+        );
+        let cache_control = resp
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .unwrap();
+        assert!(
+            cache_control.to_str().unwrap().contains("immutable"),
+            "served entry must have the immutable cache header"
+        );
+
+        // Verify the body contains the full payload.
+        let body = rt
+            .block_on(axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024))
+            .expect("body");
+        assert_eq!(
+            body.to_vec(),
+            payload,
+            "the route must serve the exact full bytes, not an empty or truncated body"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_does_not_memoize_a_failed_load() {
+        // Spec: after an unreadable-file failure is corrected with unchanged
+        // len/mtime, a second resolve must succeed. The failure (chmod 000) is
+        // a load failure, not a missing file: metadata still succeeds and the
+        // (len, mtime) stamp is unchanged by the permission repair, so a naive
+        // cache that records the failed result under that stamp would return
+        // None forever. The implementation must NOT memoize a failed load.
+        if running_as_root() {
+            eprintln!(
+                "skipping resolve_does_not_memoize_a_failed_load: \
+                 running as root, permission bits are ignored"
+            );
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+
+        let cwd = TempDir::new().expect("tempdir");
+        let file = cwd.path().join("perm-test.png");
+        let bytes = unique_bytes("resolve-memoize");
+        std::fs::write(&file, &bytes).expect("write");
+
+        // Make the file unreadable BEFORE the first resolve.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        let guard = PermRestore(file.clone());
+
+        let mut links = ImageLinks::default();
+
+        // First resolve: the file exists (stat works) but cannot be read, so
+        // load_image_from_path fails → None.
+        assert_eq!(
+            links.resolve("perm-test.png", cwd.path()),
+            None,
+            "an unreadable file must not resolve on the first attempt"
+        );
+
+        // Correct the failure WITHOUT changing content length or mtime.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        // Second resolve must succeed — the failed load must not have been
+        // memoized against the unchanged (len, mtime) stamp.
+        let r = links.resolve("perm-test.png", cwd.path()).expect(
+            "after a permission repair with unchanged len/mtime, the second resolve must succeed",
+        );
+        assert_eq!(r.id, format!("{}.png", sha256_hex(&bytes)));
+
+        drop(guard); // restore perms before the tempdir is dropped
+        cleanup_spilled(&r.id);
     }
 
     // Invariant (type-system-enforced, not runtime-testable): `rewrite` takes

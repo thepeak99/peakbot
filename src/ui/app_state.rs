@@ -6,7 +6,7 @@
 
 use crate::TodoStatus;
 use crate::config::resolve::{ProfileInfo, Selection};
-use crate::image_cache::ImageRef;
+use crate::image_cache::{self, ImageRef};
 use crate::tools::todo::TodoItem as CoreTodoItem;
 use crate::tools::view_image;
 use crate::ui::ui_trait::TodoItemAction;
@@ -1208,6 +1208,24 @@ pub(crate) fn chat_messages_from_conversation(
                 m.compacted = *compacted;
                 m.source = source.clone();
                 m.timestamp = timestamp.with_timezone(&chrono::Local);
+
+                // Heal stale/unservable view_image rows: if the persisted
+                // image_ref is missing or its cached file is gone/zero-byte,
+                // re-derive the ref from the tool's base64 payload. This
+                // rebuilds any missing image file from the transcript.
+                if tool_name == view_image::NAME {
+                    let unservable = m.images.is_empty()
+                        || m.images
+                            .iter()
+                            .any(|r| image_cache::path_for(&r.id).is_none());
+                    if unservable
+                        && let Some(fresh) = view_image::spill_ref_from_output(arguments, result)
+                    {
+                        m.images = vec![fresh];
+                        m.content = format_tool_result(tool_name, "", &m.images);
+                    }
+                }
+
                 m
             }
             ConvMsg::Summary { content, timestamp } => {
@@ -2988,5 +3006,269 @@ mod subagent_models_wire_tests {
             Some("opus"),
             "the map survives the AppState round trip"
         );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RED tests (image-cache-atomic-spill plan §T4): chat_messages_from_conversation
+// must derive/repair image refs for view_image rows whose spill failed or whose
+// cache entry is now invalid (zero-byte). Rows with a healthy ref or no payload
+// (elided) must be left alone.
+// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod chat_messages_from_conversation_image_ref_tests {
+    use super::{MessageSource, chat_messages_from_conversation};
+    use crate::conversation::{Conversation, ConversationMetadata, Message};
+    use crate::image_cache;
+    use chrono::Utc;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Unique content bytes for this test run, ensuring no collision with the
+    /// real cache or other parallel tests.
+    fn unique_bytes(tag: &str) -> Vec<u8> {
+        let n = UNIQUE_COUNTER.fetch_add(1, Ordering::SeqCst);
+        format!("peakbot-conv-image-ref-{tag}-{}-{n}", uuid::Uuid::new_v4()).into_bytes()
+    }
+
+    /// Best-effort cleanup of a deliberately poisoned cache entry. We use
+    /// `dir().join(id)` directly, not `path_for`, because `path_for` will
+    /// reject an empty file once the fix lands.
+    fn cleanup_poisoned(id: &str) {
+        let path = image_cache::dir().join(id);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Removes a poisoned cache file on drop, including on a RED panic, so the
+    /// process-wide cache is never left with a 0-byte entry between runs.
+    struct RemoveFileOnDrop(std::path::PathBuf);
+    impl Drop for RemoveFileOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn make_tool_result_msg(
+        tool_name: &str,
+        args: &str,
+        result: &str,
+        timestamp: chrono::DateTime<Utc>,
+    ) -> Message {
+        Message::ToolResult {
+            tool_name: tool_name.to_string(),
+            arguments: args.to_string(),
+            result: result.to_string(),
+            call_id: None,
+            compacted: false,
+            source: MessageSource::Human,
+            timestamp,
+        }
+    }
+
+    fn make_conversation(messages: Vec<Message>) -> Conversation {
+        Conversation {
+            id: uuid::Uuid::new_v4(),
+            name: "Test".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            messages,
+            history_epoch: 0,
+            provider_name: "test".to_string(),
+            model: "test-model".to_string(),
+            cwd: "/tmp".to_string(),
+            metadata: ConversationMetadata::default(),
+            todos: crate::tools::todo::TodoList::new(),
+            agent: None,
+            profile: None,
+            subagent_models: std::collections::BTreeMap::new(),
+            title: None,
+            title_provisional: false,
+        }
+    }
+
+    #[test]
+    fn projection_materializes_a_ref_for_a_view_image_row_whose_spill_failed() {
+        // A view_image row that ran but whose spill failed (image_ref field
+        // omitted from the result) still carries the full base64 payload.
+        // chat_messages_from_conversation must derive a fresh image_ref from
+        // that payload and attach it to the projected ChatMessage.
+        let payload = unique_bytes("no-ref");
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &payload);
+        let result = format!(
+            r#"{{"type":"image","data":"{}","mimeType":"image/png"}}"#,
+            encoded
+        );
+        let args = r#"{"path":"test-shot.png"}"#;
+
+        let conv = make_conversation(vec![make_tool_result_msg(
+            "view_image",
+            args,
+            &result,
+            Utc::now(),
+        )]);
+
+        let projected = chat_messages_from_conversation(&conv);
+        assert_eq!(projected.len(), 1);
+
+        let msg = &projected[0];
+        assert!(
+            !msg.images.is_empty(),
+            "a view_image row with a payload must get a derived image_ref"
+        );
+        let derived = &msg.images[0];
+        assert!(
+            derived.display_name.contains("test-shot"),
+            "derived display_name must come from the arguments path"
+        );
+    }
+
+    #[test]
+    fn projection_repairs_a_row_whose_ref_points_at_a_zero_byte_entry() {
+        // A view_image row whose stored image_ref points at a poisoned zero-byte
+        // cache entry must be repaired: derive a new ref from the payload and
+        // re-spill the correct content.
+        let payload = unique_bytes("zero-byte");
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &payload);
+
+        // Plant a poisoned zero-byte cache entry (unique bytes so no other
+        // parallel test can collide on the same content address).
+        let poisoned_id = format!("{}.png", sha256_hex(&unique_bytes("poisoned")));
+        let poisoned_path = image_cache::dir().join(&poisoned_id);
+        let _poison_guard = RemoveFileOnDrop(poisoned_path.clone());
+        std::fs::write(&poisoned_path, b"").expect("write 0-byte file");
+
+        // The result claims a ref, but the ref's file is zero bytes.
+        let result = format!(
+            r#"{{"type":"image","data":"{}","mimeType":"image/png","image_ref":{{"id":"{}","display_name":"old.png"}}}}"#,
+            encoded, poisoned_id
+        );
+        let args = r#"{"path":"repaired-shot.png"}"#;
+
+        let conv = make_conversation(vec![make_tool_result_msg(
+            "view_image",
+            args,
+            &result,
+            Utc::now(),
+        )]);
+
+        let projected = chat_messages_from_conversation(&conv);
+        let msg = &projected[0];
+
+        assert!(
+            !msg.images.is_empty(),
+            "repaired row must have an image_ref"
+        );
+        let repaired = &msg.images[0];
+        // The repaired ref should point to a non-zero-byte file.
+        let path = image_cache::path_for(&repaired.id)
+            .expect("repaired ref must resolve to an existing file");
+        let content = std::fs::read(&path).expect("read repaired file");
+        assert!(
+            !content.is_empty(),
+            "repaired cache entry must not be zero bytes"
+        );
+        assert_eq!(
+            content, payload,
+            "repaired cache entry must contain the correct payload"
+        );
+
+        // Clean up both the poisoned and repaired entries.
+        cleanup_poisoned(&poisoned_id);
+        if let Some(p) = image_cache::path_for(&repaired.id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn projection_keeps_the_stored_ref_when_the_row_carries_no_payload() {
+        // An elided view_image row (payload dropped after the turn) carries
+        // only the image_ref and a notice. chat_messages_from_conversation
+        // must NOT try to derive a ref — it has no payload to derive from —
+        // and must keep the stored ref as-is.
+        let stored_bytes = unique_bytes("stored-payload");
+        let stored_id = format!("{}.png", sha256_hex(&stored_bytes));
+        // Spill a real file so path_for accepts it.
+        let _ = image_cache::spill(
+            &stored_bytes,
+            rig_core::completion::message::ImageMediaType::PNG,
+            "stored.png",
+        );
+
+        let result = format!(
+            r#"{{"type":"image","image_ref":{{"id":"{}","display_name":"stored.png"}}}}"#,
+            stored_id
+        );
+        let args = r#"{"path":"original.png"}"#;
+
+        let conv = make_conversation(vec![make_tool_result_msg(
+            "view_image",
+            args,
+            &result,
+            Utc::now(),
+        )]);
+
+        let projected = chat_messages_from_conversation(&conv);
+        let msg = &projected[0];
+
+        assert_eq!(msg.images.len(), 1);
+        assert_eq!(msg.images[0].id, stored_id);
+        assert_eq!(msg.images[0].display_name, "stored.png");
+
+        // Clean up the spilled entry.
+        if let Some(p) = image_cache::path_for(&stored_id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn projection_leaves_a_healthy_view_image_row_untouched() {
+        // A view_image row whose stored image_ref points at a valid, non-zero-byte
+        // cache entry must be left completely alone: no re-derivation, no
+        // re-spill, no change to the ref. Only a metadata check should occur.
+        let payload = unique_bytes("healthy");
+        let original_ref = image_cache::spill(
+            &payload,
+            rig_core::completion::message::ImageMediaType::PNG,
+            "healthy.png",
+        )
+        .expect("spill");
+
+        let result = format!(
+            r#"{{"type":"image","data":"{}","mimeType":"image/png","image_ref":{{"id":"{}","display_name":"healthy.png"}}}}"#,
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &payload),
+            original_ref.id
+        );
+        let args = r#"{"path":"healthy-shot.png"}"#;
+
+        let conv = make_conversation(vec![make_tool_result_msg(
+            "view_image",
+            args,
+            &result,
+            Utc::now(),
+        )]);
+
+        let projected = chat_messages_from_conversation(&conv);
+        let msg = &projected[0];
+
+        assert_eq!(msg.images.len(), 1);
+        assert_eq!(msg.images[0].id, original_ref.id);
+        assert_eq!(msg.images[0].display_name, "healthy.png");
+
+        // Clean up.
+        if let Some(p) = image_cache::path_for(&original_ref.id) {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
