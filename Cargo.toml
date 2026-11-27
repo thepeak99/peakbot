@@ -251,6 +251,9 @@ docx-lite = { version = "0.2", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Chunk hashing for idempotent re-index.
 sha2 = "0.10"
+# Atomic cache writes (src/image_cache.rs): `tempfile::NamedTempFile::new_in`
+# writes to a same-directory temp file that is atomically renamed into place.
+tempfile = "3.27"
 
 # Unix process-group kill (src/pty_runner.rs): `killpg` is a raw syscall,
 # so the group killer needs libc directly. Already in the lockfile (via
@@ -295,7 +298,6 @@ rustls-platform-verifier = "0.6"
 # seeded ChaCha20Rng). Same 0.9 family perma-crypto depends on.
 rand = "0.9"
 rand_chacha = "0.9"
-tempfile = "3.27"
 insta = { version = "1.40", features = ["yaml", "serde", "filters", "json"] }
 # `default-features = false`: with defaults on, this self edge would switch
 # `host` back on and `--no-default-features` would silently test the host build.

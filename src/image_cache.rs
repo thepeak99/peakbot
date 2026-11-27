@@ -8,10 +8,18 @@
 //! `path_for_in` seam, which takes the directory explicitly so tests can
 //! inject an isolated `tempfile::TempDir` instead of sharing the
 //! process-wide [`dir`].
+//!
+//! Cache writes are atomic: payload bytes go to a private same-directory
+//! temp file that is atomically renamed into place. On a concurrent write
+//! by another process, a `persist` race is accepted when the final path
+//! becomes a valid entry (a winner from the race); otherwise the error
+//! is reported. This guarantees a reader never sees a half-written or
+//! zero-byte file at a valid content address.
 
 use rig_core::completion::message::ImageMediaType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// A displayable image, by reference. Bytes live in the spill cache.
@@ -45,8 +53,12 @@ pub fn dir() -> PathBuf {
     dir
 }
 
-/// Write `bytes` to `<dir>/<sha256-hex>.<ext>` (idempotent: skip the write if the file already exists).
-/// Returns None and logs at `warn` on ANY I/O failure — must never panic, never propagate an error.
+/// Write `bytes` to `<dir>/<sha256-hex>.<ext>` atomically. Returns an
+/// [`ImageRef`] on success. Returns `None` and logs at `warn` on ANY I/O
+/// failure or invalid input (empty payload, bad media type) — never panics,
+/// never propagates an error. An existing cache entry is a hit only if it
+/// is a regular file whose length matches the payload; otherwise it is
+/// replaced via a private temp file and atomic rename.
 pub fn spill(bytes: &[u8], media_type: ImageMediaType, display_name: &str) -> Option<ImageRef> {
     spill_in(&dir(), bytes, media_type, display_name)
 }
@@ -57,6 +69,12 @@ fn spill_in(
     media_type: ImageMediaType,
     display_name: &str,
 ) -> Option<ImageRef> {
+    // Empty payload has no bytes to hash and would poison the cache with a
+    // 0-byte file under the sha256 of nothing — reject it outright.
+    if bytes.is_empty() {
+        return None;
+    }
+
     let ext = extension_for(&media_type)?;
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -68,11 +86,24 @@ fn spill_in(
     let id = format!("{hash}.{ext}");
     let path = dir.join(&id);
 
-    if !path.exists()
-        && let Err(e) = std::fs::write(&path, bytes)
-    {
-        tracing::warn!("failed to spill image to {}: {e}", path.display());
-        return None;
+    // A hit is a regular file whose length matches the payload. A truncated
+    // or zero-byte file from a prior failed write must be replaced, not
+    // trusted. Wrong-length means the file has different bytes, so it's not
+    // a hit (content-addressing invariant).
+    let is_hit = match std::fs::metadata(&path) {
+        Ok(md) if md.is_file() && md.len() == bytes.len() as u64 => true,
+        Ok(_) => false,  // exists but wrong type or length
+        Err(_) => false, // missing
+    };
+
+    if !is_hit {
+        // Atomic write via same-directory temp file + rename. This prevents
+        // a reader from seeing a half-written file or a zero-byte leftover
+        // after a failed write attempt.
+        if let Err(e) = atomic_write(dir, &id, bytes) {
+            tracing::warn!("failed to spill image to {}: {e}", path.display());
+            return None;
+        }
     }
 
     Some(ImageRef {
@@ -81,9 +112,44 @@ fn spill_in(
     })
 }
 
+/// Write payload to a private temp file inside `dir`, then atomically rename
+/// it to the final content-addressed path. If the rename fails because the
+/// final path already exists (concurrent writer won the race), accept the
+/// result only if the final path is now a valid entry with the expected
+/// length. On any other error, the temp file is removed by its own Drop.
+fn atomic_write(dir: &Path, id: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let final_path = dir.join(id);
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{id}."))
+        .tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+
+    match tmp.persist(&final_path) {
+        Ok(_) => Ok(()),
+        Err(persist_err) => {
+            // Race: another writer persisted first. Check if the winner left
+            // a valid entry (same content, proven by length match).
+            if let Ok(md) = std::fs::metadata(&final_path)
+                && md.is_file()
+                && md.len() == bytes.len() as u64
+            {
+                Ok(()) // concurrent winner is fine
+            } else {
+                // persist_err already removed the temp file.
+                Err(std::io::Error::other(format!(
+                    "persist failed: {persist_err}"
+                )))
+            }
+        }
+    }
+}
+
 /// Parse-at-the-boundary. Returns `Some(path)` IFF `id` matches
-/// `^[0-9a-f]{64}\.(png|jpg|jpeg|gif|webp)$` AND the file exists.
-/// MUST NEVER join an unvalidated id onto the directory (path-traversal defence).
+/// `^[0-9a-f]{64}\.(png|jpg|jpeg|gif|webp)$` AND the file exists as a
+/// non-empty regular file. Zero-byte cache entries are never returned
+/// (they would be served as 200 with an empty body). MUST NEVER join an
+/// unvalidated id onto the directory (path-traversal defence).
 pub fn path_for(id: &str) -> Option<PathBuf> {
     path_for_in(&dir(), id)
 }
@@ -109,7 +175,12 @@ fn path_for_in(dir: &Path, id: &str) -> Option<PathBuf> {
     }
 
     let path = dir.join(id);
-    path.is_file().then_some(path)
+    // Reject 0-byte cache entries (historical bug: a failed write left a
+    // 0-byte file that was served as a 200 with an empty body).
+    match std::fs::metadata(&path) {
+        Ok(md) if md.is_file() && md.len() > 0 => Some(path),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -117,7 +188,7 @@ mod tests {
     use super::*;
     use rig_core::completion::message::ImageMediaType;
     use sha2::{Digest, Sha256};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
     // -- helpers -------------------------------------------------------
@@ -233,20 +304,233 @@ mod tests {
     }
 
     #[test]
-    fn spill_in_accepts_empty_byte_payload() {
-        // Spec doesn't forbid a zero-length payload; content-addressing is
-        // still well-defined (sha256 of the empty string). If the real
-        // implementation is meant to reject empty input instead, this test
-        // must be revisited together with the Architect (flagged in report).
+    fn spill_in_rejects_an_empty_payload_and_writes_nothing() {
+        // A zero-length payload is meaningless as a content-addressed image:
+        // it can never be displayed and it poisons the cache id with a hash
+        // of nothing. spill_in must reject it and write NO file.
         let tmp = TempDir::new().expect("tempdir");
-        let r = spill_in(tmp.path(), b"", ImageMediaType::PNG, "empty.png")
-            .expect("spill of empty payload should succeed");
+        let result = spill_in(tmp.path(), b"", ImageMediaType::PNG, "empty.png");
+        assert!(
+            result.is_none(),
+            "spill_in must return None for an empty payload, not create a 0-byte file"
+        );
+        assert_eq!(
+            count_entries(tmp.path()),
+            0,
+            "spill_in must not write any file for an empty payload"
+        );
+    }
 
-        let (hash_part, _ext) = r.id.split_once('.').expect("id must have an extension");
-        assert_eq!(hash_part, sha256_hex(b""));
+    #[test]
+    fn spill_in_repairs_an_existing_zero_byte_entry() {
+        // Historical bug: a failed write left a 0-byte file at the final path;
+        // `if !path.exists()` treated that as a successful prior spill and never
+        // repaired it. Now spill_in must detect the wrong length and rewrite.
+        let tmp = TempDir::new().expect("tempdir");
+        let payload = b"this is the correct full payload";
+        let expected_id = format!("{}.png", sha256_hex(payload));
 
-        let on_disk = std::fs::read(tmp.path().join(&r.id)).expect("read spilled file");
-        assert!(on_disk.is_empty());
+        // Plant the poisoned 0-byte file at the expected path.
+        let poisoned = tmp.path().join(&expected_id);
+        std::fs::write(&poisoned, b"").expect("write 0-byte file");
+        assert!(poisoned.exists());
+
+        // spill_in must repair it, not trust the empty file.
+        let r = spill_in(tmp.path(), payload, ImageMediaType::PNG, "repaired.png")
+            .expect("spill_in must repair a 0-byte entry");
+        assert_eq!(r.id, expected_id);
+
+        let on_disk = std::fs::read(&poisoned).expect("read repaired file");
+        assert_eq!(
+            on_disk, payload,
+            "repaired file must contain the full payload"
+        );
+    }
+
+    #[test]
+    fn spill_in_repairs_an_existing_truncated_entry() {
+        // A write that partially completed left a truncated file. spill_in must
+        // detect the length mismatch and rewrite the full payload.
+        let tmp = TempDir::new().expect("tempdir");
+        let payload = b"this is the correct full payload of adequate length";
+        let expected_id = format!("{}.png", sha256_hex(payload));
+
+        // Plant a truncated file (only part of the payload).
+        let truncated = tmp.path().join(&expected_id);
+        std::fs::write(&truncated, &payload[..10]).expect("write truncated file");
+        assert!(truncated.exists());
+
+        let r = spill_in(tmp.path(), payload, ImageMediaType::PNG, "repaired.png")
+            .expect("spill_in must repair a truncated entry");
+        assert_eq!(r.id, expected_id);
+
+        let on_disk = std::fs::read(&truncated).expect("read repaired file");
+        assert_eq!(
+            on_disk, payload,
+            "repaired file must contain the full payload, not the truncated bytes"
+        );
+    }
+
+    #[test]
+    fn spill_in_returns_none_when_the_destination_is_a_directory() {
+        // If something created a DIRECTORY at the expected spill path (weird
+        // but possible), writing there must fail gracefully, not panic or
+        // silently corrupt the cache.
+        let tmp = TempDir::new().expect("tempdir");
+        let payload = b"payload";
+        let expected_id = format!("{}.png", sha256_hex(payload));
+
+        // Plant a directory where the file should go.
+        let dir_at_path = tmp.path().join(&expected_id);
+        std::fs::create_dir(&dir_at_path).expect("create dir at spill path");
+
+        let result = spill_in(tmp.path(), payload, ImageMediaType::PNG, "x.png");
+        assert!(
+            result.is_none(),
+            "spill_in must return None when the destination is a directory"
+        );
+    }
+
+    #[test]
+    fn path_for_in_rejects_a_zero_byte_file() {
+        // A 0-byte cache entry is invalid and must never be served. path_for_in
+        // must reject it so the handler returns 404 instead of a 200 with empty
+        // body and a one-year immutable cache header.
+        let tmp = TempDir::new().expect("tempdir");
+        let id = format!("{}.png", hex64());
+        std::fs::write(tmp.path().join(&id), b"").expect("write 0-byte file");
+
+        assert!(
+            path_for_in(tmp.path(), &id).is_none(),
+            "path_for_in must return None for a 0-byte cache entry"
+        );
+    }
+
+    #[test]
+    fn path_for_in_still_accepts_a_non_empty_entry() {
+        // Regression guard: rejecting 0-byte files must not break the happy
+        // path for valid, non-empty entries.
+        let tmp = TempDir::new().expect("tempdir");
+        let id = format!("{}.png", hex64());
+        std::fs::write(tmp.path().join(&id), b"valid content").expect("write file");
+
+        let path = path_for_in(tmp.path(), &id)
+            .expect("path_for_in must return Some for a valid non-empty entry");
+        assert!(path.is_file());
+        assert_eq!(std::fs::read(&path).expect("read"), b"valid content");
+    }
+
+    #[test]
+    fn spill_in_does_not_rewrite_a_valid_entry() {
+        // The whole point of content-addressing is deduplication: if the file
+        // already exists with the correct length, spill_in must NOT rewrite it.
+        // We prove this deterministically by stamping the file with a fixed
+        // past mtime after the first spill. Any rewrite (in-place or via
+        // atomic temp+rename) would reset mtime to "now"; a genuine no-op
+        // leaves the pinned timestamp untouched. No sleep, no wall-clock
+        // dependence.
+        let tmp = TempDir::new().expect("tempdir");
+        let payload = b"already correct content";
+        let id = format!("{}.png", sha256_hex(payload));
+        let path = tmp.path().join(&id);
+
+        let first =
+            spill_in(tmp.path(), payload, ImageMediaType::PNG, "first.png").expect("first spill");
+        assert_eq!(first.id, id);
+
+        // Pin mtime to a fixed instant far in the past.
+        let pinned = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::open(&path)
+            .expect("open for set_times")
+            .set_times(std::fs::FileTimes::new().set_modified(pinned))
+            .expect("set_times");
+        let before = std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+
+        // Second spill with the same bytes must be a no-op.
+        let second =
+            spill_in(tmp.path(), payload, ImageMediaType::PNG, "second.png").expect("second spill");
+        assert_eq!(second.id, id);
+
+        let after = std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        assert_eq!(
+            before, after,
+            "a valid entry must not be rewritten (mtime changed from {before:?} to {after:?})"
+        );
+        assert_eq!(std::fs::read(&path).expect("read"), payload);
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_spills_all_succeed_with_one_complete_file() {
+        // Two tasks attempt to spill the same bytes concurrently. Both must
+        // succeed (return Some) and exactly one complete file must exist on
+        // disk. This validates the atomic write or lock-free design.
+        let tmp = TempDir::new().expect("tempdir");
+        let payload = b"concurrent spill payload";
+        let expected_id = format!("{}.png", sha256_hex(payload));
+
+        let dir: PathBuf = tmp.path().to_path_buf();
+        let payload1 = payload.to_vec();
+        let payload2 = payload.to_vec();
+        let dir2 = dir.clone();
+
+        let task1 = tokio::task::spawn_blocking(move || {
+            spill_in(&dir, &payload1, ImageMediaType::PNG, "t1.png")
+        });
+        let task2 = tokio::task::spawn_blocking(move || {
+            spill_in(&dir2, &payload2, ImageMediaType::PNG, "t2.png")
+        });
+
+        let r1 = task1.await.expect("task1");
+        let r2 = task2.await.expect("task2");
+
+        // Both must succeed.
+        let ref1 = r1.expect("task1 spill must succeed");
+        let ref2 = r2.expect("task2 spill must succeed");
+        assert_eq!(ref1.id, expected_id);
+        assert_eq!(ref2.id, expected_id);
+
+        // Exactly one file, with correct content.
+        assert_eq!(count_entries(tmp.path()), 1);
+        let on_disk = std::fs::read(tmp.path().join(&expected_id)).expect("read file");
+        assert_eq!(on_disk, payload);
+    }
+
+    #[test]
+    fn spill_in_leaves_no_temp_files_behind() {
+        // Repairing a poisoned entry is the path that will use a same-directory
+        // temp file + atomic rename. After the repair completes, no temporary
+        // files (e.g. .tmp, .partial) may remain: only the final content-
+        // addressed file. This exercises the temp-write path, not just the
+        // first-write path.
+        let tmp = TempDir::new().expect("tempdir");
+        let payload = b"payload for temp file check";
+        let expected_id = format!("{}.png", sha256_hex(payload));
+
+        // Poison with a truncated entry so the spill must repair (temp write).
+        std::fs::write(tmp.path().join(&expected_id), &payload[..4]).expect("write truncated");
+
+        spill_in(tmp.path(), payload, ImageMediaType::PNG, "tempcheck.png").expect("spill");
+
+        let entries: Vec<_> = std::fs::read_dir(tmp.path())
+            .expect("read_dir")
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![expected_id.clone()],
+            "after a repair the directory must contain only the final content-addressed file, \
+             no leftover temp files; got {entries:?}"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join(&expected_id)).expect("read"),
+            payload
+        );
     }
 
     // -- 5. display_name carried through unchanged ------------------------

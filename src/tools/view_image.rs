@@ -4,7 +4,7 @@
 
 use crate::image_cache::{self, ImageRef};
 use crate::tools::image_fit::{self, fit_under_ceiling};
-use crate::vision::{AttachmentError, load_image_from_path};
+use crate::vision::{AttachmentError, load_image_from_path, media_type_from_mime};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rig_core::completion::ToolDefinition;
@@ -199,10 +199,9 @@ impl Tool for ViewImageTool {
         let mime_type = media_type.to_mime_type().to_string();
         let fitted = fit_under_ceiling(bytes, media_type.clone(), self.max_image_base64_bytes)?;
 
-        let display_name = Path::new(&args.path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| args.path.clone());
+        // Construct minimal args JSON for display_name extraction.
+        let args_json = serde_json::json!({ "path": args.path });
+        let display_name = display_name_for(&args_json.to_string());
         // image_ref.id is a content address (sha256) of these bytes: spill
         // over the bytes we're about to send, not the source file, or the
         // id would address a payload nobody — model or GET /images/{id} —
@@ -287,10 +286,78 @@ pub fn image_ref_from_output(json: &str) -> Option<ImageRef> {
         .image_ref
 }
 
+/// Re-derive an [`ImageRef`] from a persisted `view_image` tool result.
+///
+/// Parses both output shapes (Plain top-level `data`/`mimeType` and Resized
+/// `parts[0].data`/`parts[0].mimeType`), decodes the base64 payload, and
+/// spills it via `image_cache::spill`. The returned ref's `id` is the
+/// content address (sha256 of decoded bytes + extension) and `display_name`
+/// is the basename of `arguments.path`. Returns `None` for non-`view_image`
+/// outputs, elided notices, invalid JSON/base64, unsupported media types,
+/// or spill failure — never panics. Used by `ui::app_state` to heal stale
+/// view_image rows whose cached image file is missing or zero-byte.
+pub fn spill_ref_from_output(args_json: &str, result_json: &str) -> Option<ImageRef> {
+    // Parse the payload shape and extract base64 data + mime type.
+    let (data_b64, mime) = match serde_json::from_str::<serde_json::Value>(result_json) {
+        Ok(value) => {
+            // Plain shape: top-level data + mimeType.
+            if value.get("type").and_then(|v| v.as_str()) == Some("image") {
+                let data = value.get("data").and_then(|v| v.as_str())?.to_string();
+                let mime = value.get("mimeType").and_then(|v| v.as_str())?.to_string();
+                (data, mime)
+            } else {
+                // Resized shape: parts[0].data + parts[0].mimeType.
+                let parts = value.get("parts").and_then(|v| v.as_array())?;
+                let part = parts.first()?;
+                let data = part.get("data").and_then(|v| v.as_str())?.to_string();
+                let mime = part.get("mimeType").and_then(|v| v.as_str())?.to_string();
+                (data, mime)
+            }
+        }
+        Err(_) => return None,
+    };
+
+    // Convert mime string to ImageMediaType via the existing conversion;
+    // unsupported types (svg/tiff/heic/…) return None.
+    let media_type = media_type_from_mime(&mime)?;
+
+    // Decode base64 payload; invalid base64 returns None.
+    let bytes = match STANDARD.decode(&data_b64) {
+        Ok(bytes) => bytes,
+        Err(_) => return None,
+    };
+
+    // Display name is the basename of arguments.path, or "image" if unknown.
+    let display_name = display_name_for(args_json);
+
+    // Spill the decoded bytes (idempotent via content address).
+    image_cache::spill(&bytes, media_type, &display_name)
+}
+
+/// Extract the display name from view_image tool arguments — the basename of
+/// `arguments.path`, or "image" if the path has no basename or is unparseable.
+/// Shared by live calls and transcript healing to ensure consistency.
+fn display_name_for(args_json: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(args_json) {
+        Ok(value) => {
+            if let Some(path) = value.get("path").and_then(|p| p.as_str()) {
+                Path::new(path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "image".to_string())
+            } else {
+                "image".to_string()
+            }
+        }
+        Err(_) => "image".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rig_core::completion::message::ToolResultContent;
+    use sha2::{Digest, Sha256};
     use std::io::Write;
     use std::path::{Path, PathBuf};
 
@@ -1027,6 +1094,185 @@ mod tests {
         assert!(matches!(content.first(), ToolResultContent::Image(_)));
     }
 
+    // ────────────────────────────────────────────────────────────────────
+    // T5: `spill_ref_from_output` — the production API that chat_messages_from_conversation
+    // will call to derive/re-spill an image ref from persisted tool output.
+    // This API does not exist yet, so these tests are compile-RED until it is
+    // implemented. They reference `super::spill_ref_from_output` deliberately:
+    // the developer makes them compile, then makes them pass.
+    // ────────────────────────────────────────────────────────────────────
+
+    static SPILL_REF_UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+    fn sha256_hex_for_test(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn spill_ref_unique_bytes(tag: &str) -> Vec<u8> {
+        let n = SPILL_REF_UNIQUE.fetch_add(1, Ordering::SeqCst);
+        format!("peakbot-spill-ref-{tag}-{}-{n}", uuid::Uuid::new_v4()).into_bytes()
+    }
+
+    fn cleanup_spill_ref(id: &str) {
+        if let Some(p) = image_cache::path_for(id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn spill_ref_from_output_derives_the_content_address_from_the_payload() {
+        // Given a view_image result with top-level data+mimeType (the Plain shape)
+        // and arguments that include a path, spill_ref_from_output must:
+        // 1. Decode the base64 payload
+        // 2. Compute sha256 of the decoded bytes
+        // 3. Spill the bytes to the cache
+        // 4. Return an ImageRef with id = sha256-hex + extension, display_name = path basename
+        let payload = spill_ref_unique_bytes("plain-shape");
+        let expected_id = format!("{}.png", sha256_hex_for_test(&payload));
+        let encoded = STANDARD.encode(&payload);
+
+        let args_json = r#"{"path":"test-image.png","auto_resize":true}"#;
+        let result_json = format!(
+            r#"{{"type":"image","data":"{}","mimeType":"image/png"}}"#,
+            encoded
+        );
+
+        let ref_ = super::spill_ref_from_output(args_json, &result_json)
+            .expect("must derive an ImageRef from a Plain-shaped view_image output");
+
+        assert_eq!(
+            ref_.id, expected_id,
+            "id must be sha256(payload) + extension"
+        );
+        assert_eq!(
+            ref_.display_name, "test-image.png",
+            "display_name must be the basename from arguments.path"
+        );
+
+        // Verify the bytes were actually spilled and are retrievable.
+        let path = image_cache::path_for(&ref_.id).expect("path_for must resolve the derived id");
+        let on_disk = std::fs::read(&path).expect("read spilled file");
+        assert_eq!(on_disk, payload);
+
+        cleanup_spill_ref(&ref_.id);
+    }
+
+    #[test]
+    fn spill_ref_from_output_reads_the_resized_shape() {
+        // The Resized shape has parts[0].data and parts[0].mimeType instead of
+        // top-level data/mimeType. spill_ref_from_output must handle this shape.
+        let payload = spill_ref_unique_bytes("resized-shape");
+        let expected_id = format!("{}.png", sha256_hex_for_test(&payload));
+        let encoded = STANDARD.encode(&payload);
+
+        let args_json = r#"{"path":"resized.png"}"#;
+        let result_json = format!(
+            r#"{{"response":"Auto-resized...","parts":[{{"type":"image","data":"{}","mimeType":"image/png"}}]}}"#,
+            encoded
+        );
+
+        let ref_ = super::spill_ref_from_output(args_json, &result_json)
+            .expect("must derive an ImageRef from a Resized-shaped view_image output");
+
+        assert_eq!(ref_.id, expected_id);
+        assert_eq!(ref_.display_name, "resized.png");
+
+        cleanup_spill_ref(&ref_.id);
+    }
+
+    #[test]
+    fn spill_ref_from_output_returns_none_for_an_elided_notice() {
+        // An elided view_image result (payload dropped) carries only a notice,
+        // no base64 data. spill_ref_from_output must return None, not try to
+        // derive a ref from nothing.
+        let args_json = r#"{"path":"original.png"}"#;
+        let result_json = r#"[image not retained in the transcript: original.png — 1234 KB of base64 dropped after the turn. Call view_image again to load it.]"#;
+
+        let result = super::spill_ref_from_output(args_json, result_json);
+        assert!(
+            result.is_none(),
+            "an elided notice has no payload to derive from; must return None"
+        );
+    }
+
+    #[test]
+    fn spill_ref_from_output_returns_none_for_non_json_result() {
+        let args_json = r#"{"path":"x.png"}"#;
+        let result_json = "not json at all {{{";
+        assert!(super::spill_ref_from_output(args_json, result_json).is_none());
+    }
+
+    #[test]
+    fn spill_ref_from_output_returns_none_for_corrupt_base64() {
+        // A well-formed view_image envelope whose `data` is not valid base64
+        // must yield None, not a bogus ref or a panic.
+        let args_json = r#"{"path":"x.png"}"#;
+        let result_json = r#"{"type":"image","data":"!!!not-base64!!!","mimeType":"image/png"}"#;
+        assert!(
+            super::spill_ref_from_output(args_json, result_json).is_none(),
+            "corrupt base64 payload must return None"
+        );
+    }
+
+    #[test]
+    fn spill_ref_from_output_returns_none_for_unsupported_mime_type() {
+        // SVG/TIFF/etc. have no content-address extension in the cache's closed
+        // set, so a ref could never satisfy path_for. The derivation must return
+        // None rather than minting an unresolvable id.
+        let payload = spill_ref_unique_bytes("unsupported-mime");
+        let encoded = STANDARD.encode(&payload);
+        let args_json = r#"{"path":"x.tiff"}"#;
+        let result_json = format!(
+            r#"{{"type":"image","data":"{}","mimeType":"image/tiff"}}"#,
+            encoded
+        );
+        assert!(
+            super::spill_ref_from_output(args_json, &result_json).is_none(),
+            "an unsupported mime type must return None"
+        );
+    }
+
+    #[test]
+    fn spill_ref_from_output_returns_none_for_unrelated_tool_result() {
+        // A bash tool result should not be parsed as a view_image output.
+        let args_json = r#"{"command":"ls"}"#;
+        let result_json = r#"Exit code: 0
+STDOUT:
+file.txt"#;
+        assert!(super::spill_ref_from_output(args_json, result_json).is_none());
+    }
+
+    #[test]
+    fn spill_ref_from_output_falls_back_to_image_for_path_without_basename() {
+        // If arguments.path has no file name component, display_name falls back
+        // to "image". (`Path::file_name()` returns None only for paths ending
+        // in a root/parent/current-dir component; a trailing normal component
+        // like `/some/dir` DOES have a basename "dir", so use `/some/dir/..`
+        // here — the basename-less input this test is actually about.)
+        let payload = spill_ref_unique_bytes("no-basename");
+        let encoded = STANDARD.encode(&payload);
+
+        let args_json = r#"{"path":"/some/dir/.."}"#;
+        let result_json = format!(
+            r#"{{"type":"image","data":"{}","mimeType":"image/png"}}"#,
+            encoded
+        );
+
+        let ref_ =
+            super::spill_ref_from_output(args_json, &result_json).expect("must derive an ImageRef");
+        assert_eq!(
+            ref_.display_name, "image",
+            "path without basename must yield display_name 'image'"
+        );
+
+        cleanup_spill_ref(&ref_.id);
+    }
     // -- TEST PLAN #13: the spilled artifact addresses the bytes actually
     //    sent to the model — the id is a content address (§A5).
 
