@@ -662,6 +662,17 @@ impl StateManager {
         for (i, msg) in messages.iter_mut().enumerate().take(boundary) {
             if !needed_tc.contains(&i) {
                 msg.compacted = true;
+                // Mirror the load policy: elide on the strength of the refs
+                // only when every one resolves to a real cache file. An
+                // unresolvable ref means the raw payload is the only copy.
+                let refs_resolve = !msg.images.is_empty()
+                    && msg
+                        .images
+                        .iter()
+                        .all(|r| crate::image_cache::path_for(&r.id).is_some());
+                if refs_resolve {
+                    msg.elide_binary_payload();
+                }
             }
         }
 
@@ -2133,6 +2144,7 @@ impl StateManager {
                             call_id: msg.call_id.clone(),
                             compacted: msg.compacted,
                             source: msg.source.clone(),
+                            images: msg.images.clone(),
                             timestamp: msg.timestamp.with_timezone(&chrono::Utc),
                         })
                     }
@@ -2491,7 +2503,12 @@ impl StateManager {
         result: String,
         call_id: Option<String>,
     ) {
-        let msg = ChatMessage::tool_result(&tool_name, &args, &result, call_id).with_source(source);
+        let mut msg =
+            ChatMessage::tool_result(&tool_name, &args, &result, call_id).with_source(source);
+        // A sub-agent row is already outside the orchestrator's live context:
+        // elide the base64 now, before it reaches AppState/broadcast/disk. The
+        // guard leaves live orchestrator rows raw; the ref survives either way.
+        msg.elide_binary_payload();
         self.update_chat(msg);
         if let Err(e) = self.persist_current() {
             tracing::error!("Failed to persist tool result: {}", e);
@@ -5123,6 +5140,7 @@ mod tests {
             source: MessageSource::SubAgent {
                 role: "researcher".into(),
             },
+            images: Vec::new(),
             timestamp: chrono::Utc::now(),
         });
         conv.messages.push(Message::ToolResult {
@@ -5132,6 +5150,7 @@ mod tests {
             call_id: Some("call-1".into()),
             compacted: false,
             source: MessageSource::Human,
+            images: Vec::new(),
             timestamp: chrono::Utc::now(),
         });
         conv.messages.push(Message::Assistant {
@@ -6466,6 +6485,232 @@ mod tests {
             matches!(tool_result.content.first(), ToolResultContent::Image(_)),
             "image tool result must reconstruct as Image, got {:?}",
             tool_result.content.first()
+        );
+    }
+
+    #[cfg(feature = "mock")]
+    #[tokio::test]
+    async fn apply_compaction_elides_newly_hidden_view_image_rows_and_keeps_refs() {
+        use crate::storage::InMemoryStorage;
+        use crate::tools::view_image;
+        use crate::ui::app_state::{MessageRole, MessageSource};
+        use std::sync::Arc;
+
+        let sm = StateManager::new_arc_with_storage(Arc::new(InMemoryStorage::default()));
+        sm.init_context_manager(mock_compaction_cm());
+        sm.create_conversation(
+            "compaction-image".into(),
+            "p".into(),
+            "m".into(),
+            String::new(),
+        );
+        // A real cache entry is what licenses elision (the raw payload is no
+        // longer the only copy), so spill actual bytes rather than fabricating
+        // a ref that nothing backs.
+        let bytes = format!("peakbot-compaction-image-{}", uuid::Uuid::new_v4()).into_bytes();
+        let r = crate::image_cache::spill(
+            &bytes,
+            rig_core::completion::message::ImageMediaType::PNG,
+            "shot.png",
+        )
+        .expect("spill must succeed into the real cache");
+        assert!(
+            crate::image_cache::path_for(&r.id).is_some(),
+            "test fixture: the ref must resolve to a cache file"
+        );
+        let args = r#"{"path":"shot.png"}"#;
+        let payload = serde_json::json!({ "type": "image", "data": "A".repeat(200_000),
+            "mimeType": "image/png", "image_ref": r })
+        .to_string();
+        sm.add_tool_call(
+            MessageSource::Human,
+            None,
+            view_image::NAME.into(),
+            args.into(),
+            Some("img-1".into()),
+        );
+        sm.add_tool_result(
+            MessageSource::Human,
+            view_image::NAME.into(),
+            args.into(),
+            payload,
+            Some("img-1".into()),
+        );
+        sm.add_assistant_message("saw it".into());
+        for i in 0..4 {
+            sm.add_user_message(format!("u{i}"));
+            sm.add_assistant_message(format!("a{i}"));
+        }
+        // A delegate pair that straddles the boundary: its call is rescued by
+        // `needed_tc`, its result stays live.
+        sm.add_tool_call(
+            MessageSource::Human,
+            None,
+            "delegate".into(),
+            r#"{"role":"mid","task":"survey"}"#.into(),
+            Some("c1".into()),
+        );
+        let sub = MessageSource::SubAgent { role: "mid".into() };
+        for i in 0..6 {
+            sm.add_tool_call(
+                sub.clone(),
+                None,
+                "bash".into(),
+                format!("{{\"i\":{i}}}"),
+                Some(format!("sub-{i}")),
+            );
+            sm.add_tool_result(
+                sub.clone(),
+                "bash".into(),
+                format!("{{\"i\":{i}}}"),
+                format!("out-{i}"),
+                Some(format!("sub-{i}")),
+            );
+        }
+        sm.add_assistant_message_sourced(sub, "sub-agent done".into());
+        sm.add_tool_result(
+            MessageSource::Human,
+            "delegate".into(),
+            r#"{"role":"mid","task":"survey"}"#.into(),
+            "DELEGATE_RESULT".into(),
+            Some("c1".into()),
+        );
+        sm.add_assistant_message("done".into());
+
+        assert!(
+            sm.force_compact().await.is_some(),
+            "compaction must run with the mock model"
+        );
+        let messages = sm.get_state().chat.messages;
+        let image_row = messages
+            .iter()
+            .find(|m| m.role == MessageRole::ToolResult && m.call_id.as_deref() == Some("img-1"))
+            .expect("image row must survive compaction");
+        assert!(image_row.compacted, "the row is behind the boundary");
+        assert!(
+            image_row
+                .tool_result
+                .as_ref()
+                .is_some_and(|s| s.len() < 512),
+            "newly hidden rows must be elided, was {:?} bytes",
+            image_row.tool_result.as_ref().map(|s| s.len())
+        );
+        assert_eq!(image_row.images, vec![r.clone()]);
+        assert_eq!(image_row.content, "🖼 shot.png");
+        let rescued = messages
+            .iter()
+            .find(|m| m.role == MessageRole::ToolCall && m.call_id.as_deref() == Some("c1"))
+            .expect("rescued delegate call");
+        assert!(
+            !rescued.compacted,
+            "a needed tool call must stay in the live context"
+        );
+
+        let value =
+            serde_json::to_value(sm.get_current_conversation().unwrap()).expect("serialize");
+        let persisted = value["messages"]
+            .as_array()
+            .expect("messages array")
+            .iter()
+            .find(|m| m["role"] == "ToolResult" && m["call_id"] == "img-1")
+            .expect("persisted ToolResult");
+        assert!(
+            persisted["result"].as_str().unwrap_or_default().len() < 512,
+            "compaction's persist must write the elided payload"
+        );
+        assert_eq!(persisted["images"][0]["id"], serde_json::json!(r.id));
+
+        if let Some(p) = crate::image_cache::path_for(&r.id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// H1 regression: a nonlive view_image row whose ImageRef has no
+    /// resolvable cache file must keep its raw base64 payload through
+    /// compaction — if the ref doesn't resolve the raw data is the only
+    /// copy, and eliding it destroys the image.
+    #[cfg(feature = "mock")]
+    #[tokio::test]
+    async fn apply_compaction_preserves_raw_payload_when_image_ref_unresolvable() {
+        use crate::image_cache::ImageRef;
+        use crate::storage::InMemoryStorage;
+        use crate::tools::view_image;
+        use crate::ui::app_state::{MessageRole, MessageSource};
+        use std::sync::Arc;
+
+        let sm = StateManager::new_arc_with_storage(Arc::new(InMemoryStorage::default()));
+        sm.init_context_manager(mock_compaction_cm());
+        sm.create_conversation(
+            "compaction-unresolvable-ref".into(),
+            "p".into(),
+            "m".into(),
+            String::new(),
+        );
+
+        // ImageRef with a cache ID that does NOT exist on disk. A distinct
+        // sentinel id from the sibling test keeps the two independent even if
+        // that fixture is later made resolvable.
+        let r = ImageRef {
+            id: format!("{}.png", "ab".repeat(32)),
+            display_name: "shot.png".into(),
+        };
+        // Precondition: nothing backs this ref, so the raw payload is the only
+        // copy of the image. Clear any stray entry to keep the test hermetic.
+        if let Some(stale) = crate::image_cache::path_for(&r.id) {
+            let _ = std::fs::remove_file(stale);
+        }
+        assert!(
+            crate::image_cache::path_for(&r.id).is_none(),
+            "test precondition: the ImageRef must not resolve to a cache file"
+        );
+        let args = r#"{"path":"shot.png"}"#;
+        let large_payload = serde_json::json!({ "type": "image", "data": "A".repeat(200_000),
+            "mimeType": "image/png", "image_ref": r })
+        .to_string();
+        sm.add_tool_call(
+            MessageSource::Human,
+            None,
+            view_image::NAME.into(),
+            args.into(),
+            Some("img-1".into()),
+        );
+        sm.add_tool_result(
+            MessageSource::Human,
+            view_image::NAME.into(),
+            args.into(),
+            large_payload.clone(),
+            Some("img-1".into()),
+        );
+
+        // Push the image row behind the compaction boundary.
+        for i in 0..6 {
+            sm.add_user_message(format!("u{i}"));
+            sm.add_assistant_message(format!("a{i}"));
+        }
+
+        assert!(
+            sm.force_compact().await.is_some(),
+            "compaction must run with the mock model"
+        );
+
+        let messages = sm.get_state().chat.messages;
+        let image_row = messages
+            .iter()
+            .find(|m| m.role == MessageRole::ToolResult && m.call_id.as_deref() == Some("img-1"))
+            .expect("image row must survive compaction");
+        assert!(image_row.compacted, "the row must be behind the boundary");
+
+        // Because the ImageRef cache file does not exist, the row's raw
+        // base64 payload must be preserved (not elided) — it is the only copy.
+        let result = image_row
+            .tool_result
+            .as_deref()
+            .expect("image row must still have a tool_result");
+        assert!(
+            result.starts_with(large_payload.as_str()),
+            "a nonlive row whose ImageRef has no resolvable cache file must keep \
+             its raw base64 payload through compaction; got {:?} bytes",
+            result.len()
         );
     }
 

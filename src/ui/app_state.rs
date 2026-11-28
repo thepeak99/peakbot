@@ -735,19 +735,14 @@ impl ChatMessage {
         !self.compacted && self.source.is_orchestrator_lane()
     }
 
-    /// Drop the raw wire payload of a tool-result row that is no longer in
-    /// the orchestrator's live context (W1). Pure; idempotent; re-derives
-    /// `content`; a no-op for every row that carries no binary payload. The
-    /// row's `images` are untouched — that is how the picture survives (W2).
-    // No production caller yet — the three sites that enforce W1 (elide on
-    // append, on compaction, and on load) are T6/T7; only the unit tests
-    // below exercise this today. Drop this allow when T6 wires up the first
-    // production caller (same situation `image_ref_from_output` was in
-    // before T4). `#[expect]` is not usable here: under `cfg(test)` the
-    // tests below *do* call this, so the expectation goes unfulfilled and
-    // fails `--all-targets`.
-    #[allow(dead_code)]
+    /// Drop the raw wire payload of a tool-result row that is no longer in the
+    /// orchestrator's live context. Pure; idempotent; re-derives `content`;
+    /// a no-op unless the row carries a ref *and* is outside that context. The
+    /// `images` are untouched — that is how the picture survives.
     pub(crate) fn elide_binary_payload(&mut self) {
+        if self.is_orchestrator_context() || self.images.is_empty() {
+            return;
+        }
         const NOTICE_PREFIX: &str = "[image not retained in the transcript: ";
 
         if self.tool_name.as_deref() != Some(view_image::NAME) {
@@ -1202,12 +1197,25 @@ pub(crate) fn chat_messages_from_conversation(
                 call_id,
                 compacted,
                 source,
+                images,
                 timestamp,
             } => {
                 let mut m = ChatMessage::tool_result(tool_name, arguments, result, call_id.clone());
                 m.compacted = *compacted;
                 m.source = source.clone();
                 m.timestamp = timestamp.with_timezone(&chrono::Local);
+
+                // Persisted refs are authoritative — overlay them over the
+                // refs `tool_result` re-derived from the payload, before the
+                // legacy heal below gets a say. Content is rewritten only for
+                // `view_image`; a foreign non-image row with persisted images
+                // must not lose its original display content.
+                if !images.is_empty() {
+                    m.images = images.clone();
+                    if tool_name == view_image::NAME {
+                        m.content = format_tool_result(tool_name, "", &m.images);
+                    }
+                }
 
                 // Heal stale/unservable view_image rows: if the persisted
                 // image_ref is missing or its cached file is gone/zero-byte,
@@ -1224,6 +1232,17 @@ pub(crate) fn chat_messages_from_conversation(
                         m.images = vec![fresh];
                         m.content = format_tool_result(tool_name, "", &m.images);
                     }
+                }
+
+                // Load-time elision: only when the row is outside the live
+                // orchestrator context AND every ref resolves to a real cache
+                // file. Otherwise the base64 is the only copy — keep it.
+                let refs_resolve = !m.images.is_empty()
+                    && m.images
+                        .iter()
+                        .all(|r| image_cache::path_for(&r.id).is_some());
+                if refs_resolve && !m.is_orchestrator_context() {
+                    m.elide_binary_payload();
                 }
 
                 m
@@ -2276,22 +2295,14 @@ mod tests {
         );
     }
 
-    // ══════════════════════════════════════════════════════════════════
-    // T4: `ChatMessage.images`, ctor extraction, `format_tool_result`'s
-    // `view_image` arm, and `elide_binary_payload`.
+    // ── ChatMessage.images, ctor extraction, `format_tool_result`'s
+    // `view_image` arm, and `elide_binary_payload` ──────────────────
     //
-    // Written BEFORE the implementation exists — every test below is
-    // expected to fail to COMPILE today (missing field `images`, missing
-    // fn `elide_binary_payload`, missing 3rd param on `format_tool_result`,
-    // and `crate::tools::view_image` being private — the last one is a
-    // real gap T4 must also close; see the delivery report).
-    //
-    // Isolation: no filesystem. `ImageRef`s are fabricated directly and
+    // Isolated: no filesystem. `ImageRef`s are fabricated directly and
     // `view_image` tool output is built as a JSON string by hand (via
-    // `ImageRef`'s own `Serialize` impl, so the wire shape can never
-    // drift from `src/image_cache.rs`). `image_cache::spill` is never
-    // called.
-    // ══════════════════════════════════════════════════════════════════
+    // `ImageRef`'s own `Serialize` impl), so the wire shape can never drift
+    // from `src/image_cache.rs`. `image_cache::spill` is never called.
+    // ──────────────────────────────────────────────────────────────────
 
     use crate::image_cache::ImageRef;
     use crate::tools::view_image;
@@ -2328,17 +2339,17 @@ mod tests {
         "Exit code: 0\nSTDOUT:\nhello world\nSTDERR:\n"
     }
 
-    /// Today's (pre-T4) exact `content` for `ChatMessage::tool_result("bash",
-    /// ..., bash_sample_result(), ...)`. Captured from the current
-    /// `format_bash_result` before any T4 code exists — this is the
-    /// regression-guard baseline for criterion 2.
+    /// The exact `content` for `ChatMessage::tool_result("bash", ..., bash_sample_result(),
+    /// ...)`. Captured from the current `format_bash_result` before any image
+    /// ref code exists — this is the regression-guard baseline for
+    /// criterion 2.
     const BASH_CONTENT_BASELINE: &str = "✅ Exit 0 | hello world";
 
-    /// Today's (pre-T4) exact serialization of a representative
-    /// `ChatMessage::tool_result("bash", ...)` row with a fixed timestamp,
-    /// captured from the current struct shape (no `images` field exists
-    /// yet). This is the regression-guard baseline for criterion 8, and
-    /// doubles as "old JSON with no images key" for criterion 10.
+    /// The exact serialization of a representative `ChatMessage::tool_result("bash", ...)`)
+    /// row with a fixed timestamp, captured from the current struct shape
+    /// (no `images` field exists). This is the regression-guard baseline for
+    /// criterion 8, and doubles as "old JSON with no images key" for
+    /// criterion 10.
     ///
     /// The `timestamp` value is a `{ts}` hole rather than a literal:
     /// `DateTime<Local>` serializes with the *machine's* UTC offset, so a
@@ -2349,8 +2360,8 @@ mod tests {
     const BASH_MESSAGE_JSON_TEMPLATE: &str = r#"{"role":"toolresult","content":"✅ Exit 0 | hello world","timestamp":{ts},"tool_name":"bash","tool_args":"{\"command\":\"echo hi\"}","tool_result":"Exit code: 0\nSTDOUT:\nhello world\nSTDERR:\n","call_id":"call_1","compacted":false}"#;
 
     /// `BASH_MESSAGE_JSON_TEMPLATE` with the timestamp rendered in the
-    /// machine's local offset — i.e. the bytes pre-T4 code would have
-    /// written on *this* host.
+    /// machine's local offset — i.e. the bytes the pre-`images` code would
+    /// have written on *this* host.
     fn bash_message_json_baseline() -> String {
         let ts = serde_json::to_string(&fixed_local_ts()).expect("timestamp serializes");
         BASH_MESSAGE_JSON_TEMPLATE.replace("{ts}", &ts)
@@ -2380,7 +2391,7 @@ mod tests {
 
     // ── format_tool_result: pure function-level tests ───────────────────
     // These call `format_tool_result(tool_name, result, images)` directly
-    // (the 3-arg signature T4 introduces) so a failure here is
+    // (the 3-arg `format_tool_result` signature) so a failure here is
     // attributable to the formatting arm itself, independent of the
     // constructor's extraction step tested further below.
 
@@ -2539,6 +2550,7 @@ mod tests {
         let huge_data = "A".repeat(2_000_000);
         let json = view_image_json(Some(&r), &huge_data);
         let mut msg = ChatMessage::tool_result(view_image::NAME, "{}", &json, None);
+        msg.compacted = true; // outside the live context: elision applies
 
         // Sanity: the row really did start out large.
         assert!(
@@ -2609,6 +2621,7 @@ mod tests {
         let json = view_image_json(Some(&r), &huge_data);
 
         let mut msg = ChatMessage::tool_result(view_image::NAME, "{}", &json, None);
+        msg.compacted = true; // outside the live context: elision applies
         msg.elide_binary_payload();
         let once = serde_json::to_string(&msg).expect("serialize after first elision");
 
@@ -2630,6 +2643,7 @@ mod tests {
         let huge_data = "A".repeat(2_000_000);
         let json = view_image_json(Some(&r), &huge_data);
         let mut msg = ChatMessage::tool_result(view_image::NAME, "{}", &json, None);
+        msg.compacted = true; // outside the live context: elision applies
 
         msg.elide_binary_payload();
 
@@ -2660,6 +2674,7 @@ mod tests {
         };
         let json = view_image_json(Some(&r), &"A".repeat(50_000));
         let mut msg = ChatMessage::tool_result(view_image::NAME, "{}", &json, None);
+        msg.compacted = true; // outside the live context: elision applies
 
         msg.elide_binary_payload();
 
@@ -2695,6 +2710,7 @@ mod tests {
         let data = "A".repeat(50_000);
         let json = view_image_json(Some(&r), &data);
         let mut msg = ChatMessage::tool_result(view_image::NAME, "{}", &json, None);
+        msg.compacted = true; // outside the live context: elision applies
 
         msg.elide_binary_payload();
 
@@ -2715,6 +2731,7 @@ mod tests {
         let r = make_ref("empty.png");
         let json = view_image_json(Some(&r), "");
         let mut msg = ChatMessage::tool_result(view_image::NAME, "{}", &json, None);
+        msg.compacted = true; // outside the live context: elision applies
 
         msg.elide_binary_payload();
 
@@ -2722,10 +2739,63 @@ mod tests {
         assert!(msg.tool_result.as_ref().is_some_and(|s| s.len() < 512));
     }
 
-    // ── Serde compatibility ───────────────────────────────────────────────
-
+    /// Lane guard: live orchestrator and background rows, and ref-less rows,
+    /// keep their payload byte-identical; a non-live subagent row elides and
+    /// keeps its ref.
+    #[test]
+    fn elide_binary_payload_lane_guard() {
+        fn assert_unchanged(mut msg: super::ChatMessage, what: &str) {
+            let before = serde_json::to_string(&msg).expect("serialize");
+            msg.elide_binary_payload();
+            assert_eq!(
+                serde_json::to_string(&msg).expect("serialize"),
+                before,
+                "{what} must stay byte-identical"
+            );
+        }
+        let r = make_ref("live.png");
+        assert_unchanged(
+            ChatMessage::tool_result(
+                view_image::NAME,
+                "{}",
+                &view_image_json(Some(&r), &"A".repeat(2_000_000)),
+                None,
+            ),
+            "live orchestrator row",
+        );
+        let mut bg = ChatMessage::tool_result(
+            view_image::NAME,
+            "{}",
+            &view_image_json(Some(&r), &"A".repeat(200_000)),
+            None,
+        );
+        bg.source = MessageSource::Background { proc_ids: vec![7] };
+        assert_unchanged(bg, "live background row");
+        let mut ref_less = ChatMessage::tool_result(
+            view_image::NAME,
+            "{}",
+            &view_image_json(None, &"A".repeat(2_000_000)),
+            None,
+        );
+        ref_less.compacted = true;
+        assert_unchanged(ref_less, "ref-less row");
+        let r = make_ref("sub.png");
+        let mut sub = ChatMessage::tool_result(
+            view_image::NAME,
+            "{}",
+            &view_image_json(Some(&r), &"A".repeat(200_000)),
+            None,
+        );
+        sub.source = MessageSource::SubAgent {
+            role: "mid".to_string(),
+        };
+        sub.elide_binary_payload();
+        assert!(sub.tool_result.as_ref().is_some_and(|s| s.len() < 512));
+        assert_eq!(sub.images, vec![r]);
+        assert_eq!(sub.content, "🖼 sub.png");
+    }
     /// Criterion 8: with `images` empty, serialization is BYTE-IDENTICAL
-    /// to today's pre-T4 output — no `"images":[]` key must appear.
+    /// to pre-`images` output — no `"images":[]` key must appear.
     #[test]
     fn chat_message_with_empty_images_serializes_byte_identical_to_pre_t4_baseline() {
         let msg = bash_baseline_message();
@@ -2755,8 +2825,8 @@ mod tests {
     }
 
     /// Criterion 10: an OLD `ChatMessage` JSON blob — no `images` key at
-    /// all, exactly what pre-T4 code persisted — must still deserialize,
-    /// yielding `images == []` via `#[serde(default)]`.
+    /// all, exactly what pre-`images` code persisted — must still
+    /// deserialize, yielding `images == []` via `#[serde(default)]`.
     #[test]
     fn deserializing_pre_t4_json_without_images_key_yields_empty_images() {
         let baseline = bash_message_json_baseline();
@@ -3010,8 +3080,8 @@ mod subagent_models_wire_tests {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// RED tests (image-cache-atomic-spill plan §T4): chat_messages_from_conversation
-// must derive/repair image refs for view_image rows whose spill failed or whose
+// Load-time image-ref repair and elision: chat_messages_from_conversation must
+// derive/repair image refs for view_image rows whose spill failed or whose
 // cache entry is now invalid (zero-byte). Rows with a healthy ref or no payload
 // (elided) must be left alone.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3020,6 +3090,7 @@ mod chat_messages_from_conversation_image_ref_tests {
     use super::{MessageSource, chat_messages_from_conversation};
     use crate::conversation::{Conversation, ConversationMetadata, Message};
     use crate::image_cache;
+    use crate::image_cache::ImageRef;
     use chrono::Utc;
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3041,6 +3112,14 @@ mod chat_messages_from_conversation_image_ref_tests {
     fn unique_bytes(tag: &str) -> Vec<u8> {
         let n = UNIQUE_COUNTER.fetch_add(1, Ordering::SeqCst);
         format!("peakbot-conv-image-ref-{tag}-{}-{n}", uuid::Uuid::new_v4()).into_bytes()
+    }
+
+    /// A payload large enough that a raw `tool_result` is unmistakably not
+    /// elided (200 KB ≫ the 512-byte notice bound).
+    fn large_bytes(tag: &str) -> Vec<u8> {
+        let mut bytes = unique_bytes(tag);
+        bytes.resize(200_000, b'x');
+        bytes
     }
 
     /// Best-effort cleanup of a deliberately poisoned cache entry. We use
@@ -3073,6 +3152,7 @@ mod chat_messages_from_conversation_image_ref_tests {
             call_id: None,
             compacted: false,
             source: MessageSource::Human,
+            images: Vec::new(),
             timestamp,
         }
     }
@@ -3270,5 +3350,169 @@ mod chat_messages_from_conversation_image_ref_tests {
         if let Some(p) = image_cache::path_for(&original_ref.id) {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    // ── Persisted refs + load-time elision (W1-c) ─────────────────────────
+
+    use rig_core::completion::message::ImageMediaType;
+
+    fn remove_cache_entry(id: &str) {
+        if let Some(p) = image_cache::path_for(id) {
+            let _ = std::fs::remove_file(p);
+        } else {
+            let _ = std::fs::remove_file(image_cache::dir().join(id));
+        }
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+    }
+
+    /// Build a persisted `Message::ToolResult` through serde so `images`
+    /// is parsed by the conversation module (today it is an unknown field;
+    /// after the field lands it is authoritative data).
+    fn persisted_tool_result(
+        args: &str,
+        result: &str,
+        images: Option<&[ImageRef]>,
+        compacted: bool,
+        source: MessageSource,
+    ) -> Message {
+        let mut v = serde_json::json!({
+            "role": "ToolResult", "tool_name": "view_image", "arguments": args,
+            "result": result, "call_id": "call-1", "compacted": compacted,
+            "source": serde_json::to_value(&source).expect("source serializes"),
+            "timestamp": "2026-01-01T00:00:00Z" });
+        if let Some(images) = images {
+            v["images"] = serde_json::to_value(images).expect("images serialize");
+        }
+        serde_json::from_value(v).expect("persisted ToolResult parses")
+    }
+
+    /// Load-time projection edges: persisted refs authoritative, legacy heal
+    /// + elide, unresolvable/no-ref rows raw, live rows raw.
+    #[test]
+    fn projection_load_behavior() {
+        fn project(
+            args: &str,
+            result: &str,
+            images: Option<&[ImageRef]>,
+            compacted: bool,
+        ) -> super::ChatMessage {
+            let conv = make_conversation(vec![persisted_tool_result(
+                args,
+                result,
+                images,
+                compacted,
+                MessageSource::Human,
+            )]);
+            chat_messages_from_conversation(&conv).remove(0)
+        }
+        fn is_elided(m: &super::ChatMessage) -> bool {
+            m.tool_result.as_ref().is_some_and(|s| s.len() < 512)
+        }
+        fn img_result(ref_: &ImageRef, data: &str) -> String {
+            serde_json::json!({"type":"image","data":data,"mimeType":"image/png",
+                "image_ref":ref_})
+            .to_string()
+        }
+        // Persisted refs win over payload refs; non-live resolving row elides.
+        let persisted = image_cache::spill(
+            &unique_bytes("persisted"),
+            ImageMediaType::PNG,
+            "persisted.png",
+        )
+        .expect("spill");
+        let payload_bytes = large_bytes("payload");
+        let payload =
+            image_cache::spill(&payload_bytes, ImageMediaType::PNG, "payload.png").expect("spill");
+        let msg = project(
+            r#"{"path":"persisted.png"}"#,
+            &img_result(&payload, &base64_encode(&payload_bytes)),
+            Some(std::slice::from_ref(&persisted)),
+            true,
+        );
+        assert_eq!(
+            msg.images,
+            vec![persisted.clone()],
+            "persisted refs win over payload refs"
+        );
+        assert!(is_elided(&msg), "resolving non-live row elides on load");
+        assert_eq!(msg.content, "🖼 persisted.png");
+        remove_cache_entry(&persisted.id);
+        remove_cache_entry(&payload.id);
+        // Legacy row (no ref) heals from payload, then elides.
+        let legacy_bytes = large_bytes("legacy");
+        let legacy_result = serde_json::json!({"type":"image","data":
+            base64_encode(&legacy_bytes),"mimeType":"image/png"})
+        .to_string();
+        let msg = project(r#"{"path":"legacy-shot.png"}"#, &legacy_result, None, true);
+        assert_eq!(msg.images.len(), 1, "legacy row heals from payload");
+        assert_eq!(
+            msg.images[0].id,
+            format!("{}.png", sha256_hex(&legacy_bytes))
+        );
+        assert_eq!(msg.images[0].display_name, "legacy-shot.png");
+        assert!(is_elided(&msg), "healed non-live row may elide");
+        assert_eq!(msg.content, "🖼 legacy-shot.png");
+        remove_cache_entry(&msg.images[0].id);
+        // Unresolvable persisted ref keeps row raw.
+        let missing = ImageRef {
+            id: format!("{}.png", sha256_hex(&unique_bytes("missing"))),
+            display_name: "missing.png".to_string(),
+        };
+        let missing_result = serde_json::json!({"type":"image","data":
+            "not base64!!!","mimeType":"image/png","pad":"A".repeat(200_000)})
+        .to_string();
+        let msg = project(
+            r#"{"path":"missing.png"}"#,
+            &missing_result,
+            Some(std::slice::from_ref(&missing)),
+            true,
+        );
+        assert_eq!(
+            msg.images,
+            vec![missing],
+            "unresolved persisted ref still carried"
+        );
+        assert_eq!(
+            msg.tool_result.as_deref(),
+            Some(missing_result.as_str()),
+            "unresolvable ref leaves raw payload"
+        );
+        // No-ref row stays raw.
+        let no_ref_result =
+            serde_json::json!({"type":"text","text":"A".repeat(200_000)}).to_string();
+        let msg = project(r#"{"path":"unknown.png"}"#, &no_ref_result, None, true);
+        assert!(msg.images.is_empty());
+        assert_eq!(
+            msg.tool_result.as_deref(),
+            Some(no_ref_result.as_str()),
+            "no-ref row never elides"
+        );
+        // Live row stays raw and uses persisted ref (not healed to payload).
+        let live_persisted =
+            image_cache::spill(&unique_bytes("live"), ImageMediaType::PNG, "live.png")
+                .expect("spill");
+        let live_payload = large_bytes("live-payload");
+        let derived = format!("{}.png", sha256_hex(&live_payload));
+        let live_result = serde_json::json!({"type":"image","data":
+            base64_encode(&live_payload),"mimeType":"image/png"})
+        .to_string();
+        let msg = project(
+            r#"{"path":"live.png"}"#,
+            &live_result,
+            Some(std::slice::from_ref(&live_persisted)),
+            false,
+        );
+        assert_eq!(msg.images, vec![live_persisted.clone()]);
+        assert_eq!(
+            msg.tool_result.as_deref(),
+            Some(live_result.as_str()),
+            "live row stays raw"
+        );
+        assert_eq!(msg.content, "🖼 live.png");
+        remove_cache_entry(&live_persisted.id);
+        remove_cache_entry(&derived);
     }
 }
