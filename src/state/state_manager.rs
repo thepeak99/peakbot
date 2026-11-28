@@ -1075,12 +1075,22 @@ impl StateManager {
     /// ```
     pub fn subscribe(&self) -> mpsc::Receiver<AppState> {
         let (sender, receiver) = mpsc::channel(STATE_SUBSCRIBER_BUFFER);
-        // Send current state immediately so subscriber is up-to-date.
-        // Apply the same display-reasoning gate as every broadcast.
-        let mut current = self.state.read().unwrap().clone();
+        // Acquire the state read lock and hold it through the entire
+        // registration: clone → strip → initial try_send → subscribers
+        // push. A concurrent mutation must either complete before we clone
+        // (and its notification reaches no one yet — we send the snapshot
+        // directly) or it waits until after we've pushed, in which case
+        // its notify_update broadcast will include this subscriber. This
+        // closes the pre-existing clone→push gap.
+        //
+        // Lock order is consistent across the module:
+        //   state (read) → display_reasoning (read) → subscribers (write)
+        let state_guard = self.state.read().unwrap();
+        let mut current = state_guard.clone();
         self.strip_thinking_from_app_state(&mut current);
         let _ = sender.try_send(current);
         self.subscribers.write().unwrap().push(sender);
+        drop(state_guard);
         receiver
     }
 
@@ -1526,6 +1536,14 @@ impl StateManager {
         // new value. Every mutation path in this file goes through
         // `notify_update`, so this is the single source of truth.
         self.revision.fetch_add(1, Ordering::Release);
+
+        // Headless optimization: if no one is listening, skip the whole
+        // AppState clone/strip/send dance — it was wasted CPU. The TUI and
+        // other in-process consumers still see the change via revision(),
+        // and a new subscriber will get a current snapshot on subscribe.
+        if self.subscribers.read().unwrap().is_empty() {
+            return;
+        }
 
         let mut state = state.clone();
         self.strip_thinking_from_app_state(&mut state);
@@ -3733,7 +3751,11 @@ impl Default for StateManager {
 }
 
 #[cfg(test)]
+mod allocation_tests;
+
+#[cfg(test)]
 mod lineage_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
