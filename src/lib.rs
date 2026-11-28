@@ -8,6 +8,10 @@
 /// could drift from the binary the user actually runs.
 pub const PEAKBOT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// Arena-cap optimization: limit glibc's mmap arenas on Linux before any
+// threads spin up. Applied at the very start of fn main(), before
+// Cli::parse and before the Tokio runtime exists.
+pub mod arena_cap;
 pub mod attachments;
 pub mod bg_processes;
 pub mod boot;

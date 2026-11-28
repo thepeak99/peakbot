@@ -171,6 +171,11 @@ pub enum Message {
         compacted: bool,
         #[serde(default, skip_serializing_if = "MessageSource::is_human")]
         source: MessageSource,
+        /// Image refs this result produced (view_image). Persists so a
+        /// reloaded row can show the picture even when the base64
+        /// payload is elided.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<crate::image_cache::ImageRef>,
         /// Timestamp when tool was executed
         timestamp: DateTime<Utc>,
     },
@@ -247,6 +252,15 @@ impl Message {
         result: String,
         call_id: Option<String>,
     ) -> Self {
+        // Derive refs from the payload exactly like `ChatMessage::tool_result`:
+        // a fresh `view_image` result carries its `image_ref` on the wire.
+        let images = if tool_name == crate::tools::view_image::NAME {
+            crate::tools::view_image::image_ref_from_output(&result)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
         Message::ToolResult {
             tool_name,
             arguments,
@@ -254,6 +268,7 @@ impl Message {
             call_id,
             compacted: false,
             source: MessageSource::Human,
+            images,
             timestamp: Utc::now(),
         }
     }

@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use peakbot::arena_cap;
 use peakbot::boot::{WebBoot, WebSession};
 use peakbot::config::resolve::{LoadError, ParseCtx, Source};
 use peakbot::config::{ConfigErrors, ConfigFileKind, WebConfig, auto_migrate, resolve_token};
@@ -512,8 +513,17 @@ fn print_service_report(report: &peakbot::install::ServiceReport) {
     print!("{}", peakbot::install::format_service_report(report));
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Synchronous entry point. Replaces `#[tokio::main]` so the glibc arena cap
+/// can be applied before Tokio creates any threads (which would already grab
+/// arenas). `apply_before_runtime()` must run here, not in the async body.
+fn main() -> Result<()> {
+    // Apply the glibc arena cap before anything else, while the process is
+    // still single-threaded (no logger, no Tokio workers). That ordering — not
+    // any thread-safety guarantee — is what makes the `mallopt` call safe. It
+    // must also precede `Cli::parse()` so no library code can spin up threads
+    // first.
+    let arena_cap = arena_cap::apply_before_runtime();
+
     // Mode must be known before tracing init: under stdio stdout is the
     // NDJSON wire, so logs MUST go to stderr or they corrupt the protocol.
     let cli = Cli::parse();
@@ -522,14 +532,25 @@ async fn main() -> Result<()> {
         eprintln!("warning: --web is deprecated; the web UI is now the default");
     }
 
-    // ── Subcommand dispatch — BEFORE `Config::load()` (plan §E.12) ──
+    // Build the Tokio runtime after the cap is in place. Both the async
+    // subcommand path and the normal boot need it; `new_multi_thread()` with
+    // `enable_all()` matches the old `#[tokio::main]` behavior.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Tokio runtime should build");
+
+    // ── Subcommand dispatch — BEFORE tracing init and `Config::load()` ──
     //
     // `peakbot install` and `peakbot service …` must work on a machine with
     // no config — the install verb is the *first* step on a fresh box, and
     // the service verb is what gets re-run after every self-update. Any
-    // "no config" gate that ran before this branch would be a bug.
+    // "no config" gate that ran before this branch would be a bug. Dispatch
+    // and return before the tracing subscriber exists, exactly as it did
+    // before the runtime conversion, so these verbs stay silent on the log
+    // channel.
     if let Some(cmd) = cli.command.clone() {
-        return run_subcommand(cmd, &cli).await;
+        return rt.block_on(run_subcommand(cmd, &cli));
     }
 
     if mode == Mode::Stdio {
@@ -537,6 +558,19 @@ async fn main() -> Result<()> {
     } else {
         log_subscriber(std::io::stdout, mode).init();
     }
+
+    // Report the arena-cap outcome now that the subscriber is live.
+    // `Refused` always warns (naming `M_ARENA_MAX`); `Applied`/`EnvOverride`
+    // log at debug; `Unsupported` is silent.
+    arena_cap.report();
+
+    rt.block_on(run(cli))
+}
+
+/// Async boot body. Runs on the Tokio runtime created by fn main().
+/// Called exactly once via `rt.block_on(run(cli))`.
+async fn run(cli: Cli) -> Result<()> {
+    let mode = cli.mode();
 
     // Arm the `PEAKBOT_SNIFF` debug log before any client exists, so no LLM
     // call can slip past it. Off unless the env var names a path.
