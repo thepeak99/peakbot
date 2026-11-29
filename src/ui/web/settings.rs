@@ -457,6 +457,14 @@ async fn get_settings(
         "global_path": global_path.to_string_lossy().to_string(),
         "repo_path": repo_path.to_string_lossy().to_string(),
         "repo_exists": repo_path.exists(),
+        // cloud_only (P4): true exactly when the loaded config has general.cloud
+        // set and no profiles at all (a cloud-only config). False for local-profile
+        // configs, configs with remote profiles, and needs_setup. home() returns
+        // None only for a truly zero-profile cloud config.
+        "cloud_only": state.deps.as_ref().is_some_and(|d| {
+            d.config.general.cloud.is_some()
+                && d.config.catalog.home().is_none()
+        }),
         // The filterable list — `delegate` is not filterable (§2).
         "builtin_tools": BUILTIN_TOOL_NAMES
             .iter()

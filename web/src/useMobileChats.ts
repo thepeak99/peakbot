@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isMobile } from "./desktop";
 import { useBackDismiss } from "./useBackDismiss";
 import { foldActivity, NO_ACTIVITY, type Activity } from "./chatList";
-import { saveLastChat } from "./mobileStorage";
+import { clearLandOnChats, peekLandOnChats, saveLastChat } from "./mobileStorage";
 import { profileFromUrl, type ConversationSummary } from "./state";
 import type { AgentConnection } from "./useAgent";
 
@@ -30,7 +30,14 @@ export function useMobileChats(
   // The shell never changes during the page's life, so hooks stay unconditional
   // and only the effects are gated.
   const [enabled] = useState(isMobile);
-  const [screen, setScreen] = useState<Screen>("conversation");
+  // P4 — honor the land-on-Chats marker: if set, open on the Chats list
+  // instead of the last conversation. Peek is pure (StrictMode safe); clear
+  // in an effect so the marker is consumed exactly once.
+  const [landOnChats] = useState(() => enabled && peekLandOnChats(window.sessionStorage));
+  const [screen, setScreen] = useState<Screen>(landOnChats ? "chats" : "conversation");
+  useEffect(() => {
+    if (landOnChats) clearLandOnChats(window.sessionStorage);
+  }, [landOnChats]);
   // Folded running/unread, derived from each fresh conversations array. State
   // (not a ref) so a changed fold re-renders; `loaded` flips on the first list
   // that arrives after mount.

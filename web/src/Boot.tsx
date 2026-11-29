@@ -1,12 +1,15 @@
 // T33 (D10 trigger + D12 `/setup` alias, spec §9.13): the first-run gate.
 //
-// `Boot` wraps <App/> in main.tsx and owns the `needs_setup` decision so the
-// chat (App → useAgent → /ws) is NEVER mounted on an unconfigured server —
-// the socket would 503. On mount it fetches GET /api/settings; only when
-// `needs_setup` does it also fetch GET /api/config?scope=global (for the §6.9
-// derived restart-pending state). Any failure of the settings endpoint (404
-// on an older server, 403, network) falls back to rendering the children —
-// Boot must never block the chat.
+// `Boot` wraps <App/> in main.tsx and owns the boot decision so the chat
+// (App → useAgent → /ws) is NEVER mounted on an unconfigured server — the
+// socket would 503. On mount it fetches GET /api/settings. Any failure of
+// the settings endpoint (404 on an older server, 403, network) falls back
+// to rendering the children — Boot must never block the chat.
+//
+// Boot phases:
+//   - `cloud_only: true` (regardless of needs_setup) → mount CloudFirst
+//   - `needs_setup: false` → mount the chat App
+//   - `needs_setup: true` and `cloud_only: false/absent` → mount FirstRun wizard
 //
 // `/setup` is an alias for old bookmarks: with `needs_setup` it lands on the
 // same guided FirstRun; once configured it is just the chat.
@@ -14,11 +17,13 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { getConfig, getSettings } from "./settings/api";
 import { FirstRun } from "./settings/firstRun";
+import { CloudFirst } from "./cloud/CloudFirst";
 import type { ConfigText, SettingsMeta } from "./settings/types";
 
 type Phase =
   | { kind: "loading" }
   | { kind: "app" }
+  | { kind: "cloud_first" }
   | { kind: "setup"; meta: SettingsMeta; global: ConfigText; closed: boolean };
 
 export function Boot({ children }: { children: ReactNode }) {
@@ -30,6 +35,15 @@ export function Boot({ children }: { children: ReactNode }) {
       try {
         const meta = await getSettings();
         if (cancelled) return;
+        // P4 — cloud-first onboarding: when the server is cloud-only,
+        // mount the cloud login screen regardless of needs_setup. This
+        // covers both the initial no-config case and the post-restart
+        // case where the config has been written but the user hasn't
+        // logged in yet.
+        if (meta.cloud_only === true) {
+          setPhase({ kind: "cloud_first" });
+          return;
+        }
         if (!meta.needs_setup) {
           setPhase({ kind: "app" });
           return;
@@ -60,6 +74,11 @@ export function Boot({ children }: { children: ReactNode }) {
   }
 
   if (phase.kind === "app") return <>{children}</>;
+
+  // P4 — cloud-first onboarding.
+  if (phase.kind === "cloud_first") {
+    return <CloudFirst>{children}</CloudFirst>;
+  }
 
   // Wizard closed with Esc: the strip stays, with a way back in.
   if (phase.closed) {

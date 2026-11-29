@@ -24,6 +24,12 @@ export default defineConfig({
       // Cloud pane/modal/banner are DOM components (design §G); the pure-logic
       // `types.test.ts` / `store.test.ts` in the same directory stay on `node`.
       ["src/cloud/**/*.test.tsx", "jsdom"],
+      // Boot cloud-only test: needs DOM for the Boot component.
+      ["src/Boot.cloudOnly.test.tsx", "jsdom"],
+      // useMobileChats landOnChats test: needs DOM for the React hook.
+      ["src/useMobileChats.landOnChats.test.tsx", "jsdom"],
+      // mobileStorage landOnChats test: needs window.sessionStorage.
+      ["src/mobileStorage.landOnChats.test.ts", "jsdom"],
     ],
     setupFiles: ["./vitest.setup.ts"],
   },

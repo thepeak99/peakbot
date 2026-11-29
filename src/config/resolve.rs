@@ -703,36 +703,34 @@ impl Config {
         })
     }
 
-    /// IO wrapper used by boot and reload (§5.4): reads the global file
-    /// and — when `repo == RepoMode::Include` — `<cwd>/.peakbot/config.yaml`,
-    /// then calls [`Self::parse`]. A missing global file is
-    /// `LoadError::Missing`; the repo file never replaces it.
-    pub fn load(cwd: &Path, repo: RepoMode, ctx: &ParseCtx<'_>) -> Result<Config, LoadError> {
-        let Some(global_path) = get_config_file_path() else {
-            // No platform config dir (no HOME) — the path is unknown, so
-            // report the cwd the caller asked to load from.
-            return Err(LoadError::Missing(cwd.to_path_buf()));
-        };
+    /// Load from an explicit global config path (the shared load-at-path/dir
+    /// helper used by boot, reload, and cloud-first bootstrap). This is the
+    /// core IO+parse logic; `Config::load` wraps it to derive the path from
+    /// the platform config dir.
+    pub fn load_from_path(
+        global_path: &Path,
+        cwd: &Path,
+        repo: RepoMode,
+        ctx: &ParseCtx<'_>,
+    ) -> Result<Config, LoadError> {
         if !global_path.exists() {
-            return Err(LoadError::Missing(global_path));
+            return Err(LoadError::Missing(global_path.to_path_buf()));
         }
-        let text = std::fs::read_to_string(&global_path)
-            .map_err(|e| LoadError::Io(global_path.clone(), e))?;
-        // The same check as `parse` step 2, run here so a legacy file maps
-        // to `Legacy` (auto-migration territory) instead of `Invalid`.
+        let text = std::fs::read_to_string(global_path)
+            .map_err(|e| LoadError::Io(global_path.to_path_buf(), e))?;
         if serde_yaml::from_str::<Value>(&text).is_ok_and(|doc| is_legacy(&doc)) {
-            return Err(LoadError::Legacy(global_path));
+            return Err(LoadError::Legacy(global_path.to_path_buf()));
         }
         let repo_path = cwd.join(".peakbot").join("config.yaml");
         let repo_text = match repo {
             RepoMode::Include if repo_path.exists() => Some(
                 std::fs::read_to_string(&repo_path)
-                    .map_err(|e| LoadError::Io(repo_path.clone(), e))?,
+                    .map_err(|e| LoadError::Io(repo_path.to_path_buf(), e))?,
             ),
             _ => None,
         };
         let global = Source {
-            path: &global_path,
+            path: global_path,
             text: &text,
         };
         let repo_src = repo_text.as_ref().map(|t| Source {
@@ -743,6 +741,19 @@ impl Config {
             Ok(cfg) => Ok(cfg),
             Err(errors) => Err(LoadError::Invalid(errors)),
         }
+    }
+
+    /// IO wrapper used by boot and reload (§5.4): reads the global file
+    /// and — when `repo == RepoMode::Include` — `<cwd>/.peakbot/config.yaml`,
+    /// then calls [`Self::load_from_path`]. A missing global file is
+    /// `LoadError::Missing`; the repo file never replaces it.
+    pub fn load(cwd: &Path, repo: RepoMode, ctx: &ParseCtx<'_>) -> Result<Config, LoadError> {
+        let Some(global_path) = get_config_file_path() else {
+            // No platform config dir (no HOME) — the path is unknown, so
+            // report the cwd the caller asked to load from.
+            return Err(LoadError::Missing(cwd.to_path_buf()));
+        };
+        Self::load_from_path(&global_path, cwd, repo, ctx)
     }
 }
 

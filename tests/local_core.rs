@@ -211,9 +211,9 @@ async fn local_core_contract() {
         cache: tmp.path().join("cache"),
     });
 
-    // ── Scenario A: empty config root ⇒ needs_setup server ────────────────
-    // No config.yaml yet: boot must succeed (never an error) and serve the
-    // settings surface reporting `needs_setup: true`.
+    // ── Scenario A: empty config root ⇒ cloud-first Ready server ──────────
+    // No config.yaml yet: cloud-first boot must create it (the exact
+    // cloud-only config) and boot Ready — not a needs_setup server.
     let core = LocalCore::boot(TOKEN.to_string())
         .await
         .expect("boot on an empty config root");
@@ -225,8 +225,20 @@ async fn local_core_contract() {
 
     let settings = get_settings(addr).await;
     assert_eq!(
-        settings["needs_setup"], true,
-        "an empty config root must boot a needs_setup server; got: {settings}"
+        settings["needs_setup"], false,
+        "an empty config root must boot a Ready (not needs_setup) server via cloud-first; got: {settings}"
+    );
+    assert_eq!(
+        settings["cloud_only"], true,
+        "the cloud-first created config must be cloud-only; got: {settings}"
+    );
+
+    // The cloud-first boot must have created config.yaml with the exact bytes.
+    let created_config = std::fs::read_to_string(config_root.join("config.yaml"))
+        .expect("config.yaml must be created");
+    assert_eq!(
+        created_config, "general:\n  cloud:\n    relay: https://cloud.shifu.sh\n    ca: system\n",
+        "the created config must be exactly the cloud-first config"
     );
 
     // ── Scenario B: a valid mock config ⇒ a full chat turn over /ws ───────

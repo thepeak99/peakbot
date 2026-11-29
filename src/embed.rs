@@ -3,8 +3,9 @@
 //! on whatever listener it is handed — again after iOS reclaims one.
 //!
 //! Local limits: global config only (`RepoMode::Ignore`), no skills,
-//! no MCP, no shell. A missing or invalid config boots the needs_setup
-//! server, so the first-run wizard can write one; only IO fails the boot.
+//! no MCP, no shell. A missing config triggers cloud-first boot (P4):
+//! the shared loader creates the cloud-only config and boots Ready; only
+//! invalid config or IO failure boots the needs_setup server.
 
 use crate::SkillRegistry;
 use crate::boot::{WebBoot, WebSession, session_deps, web_boot};
@@ -177,7 +178,9 @@ fn cloud_store(config: &Config) -> anyhow::Result<std::sync::Arc<dyn crate::clou
 }
 
 /// Migrate, then load the global config. Any failure but IO means "set up
-/// again": the reason is logged and the SPA shows first-run.
+/// again": the reason is logged and the SPA shows first-run. Cloud-first
+/// boot (P4): on a missing config, the shared loader creates the
+/// cloud-only config and boots Ready (not NeedsSetup).
 fn load_session(config_dir: &Path, boot_cwd: &Path) -> anyhow::Result<WebSession> {
     let boot_notices = match auto_migrate(config_dir, None) {
         Ok(outcome) => outcome.notices(),
@@ -188,12 +191,22 @@ fn load_session(config_dir: &Path, boot_cwd: &Path) -> anyhow::Result<WebSession
         }
     };
     let ctx = ParseCtx { known_skills: &[] };
-    let config = match Config::load(boot_cwd, RepoMode::Ignore, &ctx) {
+    // The Local edition is always eligible for cloud-first boot: web mode,
+    // never pinned, never a repo config. The shared loader creates the
+    // cloud-only config on a missing config and boots Ready.
+    let config = match crate::boot::load_config_cloud_first(
+        boot_cwd,
+        RepoMode::Ignore,
+        &ctx,
+        config_dir,
+        true,
+    ) {
         Ok(config) => config,
         Err(LoadError::Io(path, e)) => {
             return Err(anyhow::Error::new(e).context(format!("cannot read {}", path.display())));
         }
         Err(LoadError::Missing(_)) => {
+            // Bootstrapping failed or write failed — fall back to setup.
             return Ok(WebSession::NeedsSetup {
                 migrate_error: None,
             });
