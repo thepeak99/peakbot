@@ -32,71 +32,35 @@ pub fn cloud_first_allowed(web_mode: bool, pinned: bool, repo_config_exists: boo
     web_mode && !pinned && !repo_config_exists
 }
 
-/// Write the cloud-first config atomically with mode 0600. Create-only:
-/// if `<config_dir>/config.yaml` already exists, this is a no-op (never
-/// overwrites, never creates a backup). Creates missing parent directories.
-///
-/// Uses a unique same-directory temp file + atomic hard_link: a concurrent
-/// writer that creates the file between our exists() check and the
-/// hard_link is detected by hard_link failing with EEXIST, in which case
-/// we preserve the existing file and clean up our temp. A unique temp name
-/// prevents the TOCTOU race on a fixed temp file name (truncating another
-/// writer's temp). On a filesystem that does not support hard links, the
-/// write fails and the caller falls back to the NeedsSetup path.
+/// Create `<config_dir>/config.yaml` with the exact [`CLOUD_FIRST_CONFIG`]
+/// bytes and mode 0600. Create-only via `O_CREAT | O_EXCL` (`create_new`):
+/// an existing file is left untouched and a concurrent creator loses with
+/// `AlreadyExists` (a no-op); any other error propagates. Missing parent
+/// directories are created first.
 pub fn write_cloud_first_config(config_dir: &Path) -> anyhow::Result<()> {
     use std::io::Write;
 
     let final_path = config_dir.join("config.yaml");
 
-    // If the file already exists, this is a no-op (create-only).
-    if final_path.exists() {
-        return Ok(());
-    }
-
-    // Create the parent directory if needed.
     std::fs::create_dir_all(config_dir)?;
 
-    // Use a unique temp name so concurrent first boots don't clobber each
-    // other's temp file (the TOCTOU race on a fixed temp name). tempfile_in
-    // creates the file with O_CREAT|O_EXCL (create_new semantics), never
-    // truncating an existing inode.
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".config.yaml.cloud-first.")
-        .tempfile_in(config_dir)?;
-
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    tmp.write_all(CLOUD_FIRST_CONFIG.as_bytes())?;
-    tmp.flush()?;
 
-    // Atomic create-only via hard_link: if final_path already exists
-    // (race), hard_link fails with EEXIST and the existing file is
-    // preserved. On success, final_path now exists; clean up the temp.
-    let tmp_path = tmp.path().to_path_buf();
-    match std::fs::hard_link(&tmp_path, &final_path) {
-        Ok(()) => {
-            // Final path created successfully. Remove the temp (keep the
-            // TempFile open so its Drop doesn't race with our unlink).
-            let _ = std::fs::remove_file(&tmp_path);
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Race: final path was created between our exists() check
-            // and the hard_link. The existing file is preserved.
-            // Drop the TempFile to clean up the unique temp.
-            Ok(())
-        }
-        Err(e) => {
-            // Other error (including hard_link not supported). Drop the
-            // TempFile to clean up, then return the error so the caller
-            // (load_config_cloud_first) falls back to NeedsSetup.
-            Err(e.into())
-        }
-    }
+    let mut file = match opts.open(&final_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    file.write_all(CLOUD_FIRST_CONFIG.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Load the global config, bootstrapping the cloud-first config if it is

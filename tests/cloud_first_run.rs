@@ -308,8 +308,8 @@ fn write_creates_no_backup() {
     assert!(!pre.exists(), "no .pre-0.24 backup file");
 }
 
-/// Concurrent creation: if the file is created between the exists() check
-/// and the hard_link, the existing file is preserved (no overwrite).
+/// Create-only: an existing file is preserved (no overwrite). A creator
+/// that loses the race gets `AlreadyExists` from `create_new` and no-ops.
 #[test]
 fn write_preserves_concurrent_existing_file() {
     let tmpdir = tempfile::tempdir().expect("tempdir");
@@ -334,9 +334,9 @@ fn write_preserves_concurrent_existing_file() {
 
 /// Real concurrent-writers race: several threads simultaneously call
 /// write_cloud_first_config on an initially missing directory. All must
-/// converge: one wins (hard_link succeeds), the rest lose with EEXIST.
-/// The final file must be exactly CLOUD_FIRST_CONFIG, and no temp files
-/// may remain.
+/// converge: one wins via `create_new` (`O_CREAT | O_EXCL`), the rest
+/// get `AlreadyExists` and no-op. The final file must be exactly
+/// CLOUD_FIRST_CONFIG, and no temp files may remain.
 #[test]
 fn write_concurrent_threads_all_converge_without_corruption() {
     use std::sync::{Arc, Barrier};
