@@ -8,6 +8,7 @@ import { ALL_MACHINES } from "./chatList";
 
 export const LAST_CHAT_KEY = "peakbot.mobile.lastChat";
 export const MACHINE_KEY = "peakbot.mobile.machine";
+export const LAND_ON_CHATS_KEY = "peakbot.landOnChats";
 
 export interface LastChat {
   readonly convo: string;
@@ -112,4 +113,38 @@ export function bootMobileChats(): void {
   const params = new URLSearchParams(window.location.search);
   const target = resumeTarget(params.get("convo"), params.get("profile"), loadLastChat(window.localStorage));
   if (target !== null) setConvoInUrl(target.convo, target.profile);
+}
+
+/** P4 — mark the next boot to land on the Chats list instead of the last
+ * conversation. Best-effort: losing the marker only costs the next boot's
+ * destination choice. Uses sessionStorage (one-shot, gone when the tab dies)
+ * because the desktop restart sentinel navigates away, losing localStorage
+ * writes in the same task. */
+export function markLandOnChats(storage: Storage): void {
+  try {
+    storage.setItem(LAND_ON_CHATS_KEY, "1");
+  } catch {
+    // storage refused; the next boot falls back to the normal path.
+  }
+}
+
+/** Pure read: does the marker say "land on Chats"? Always returns a bool;
+ * never throws even when storage is denied. Safe to call in a React hook
+ * render pass (StrictMode safe). */
+export function peekLandOnChats(storage: Storage): boolean {
+  try {
+    return storage.getItem(LAND_ON_CHATS_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Remove the land-on-Chats marker (after it has been acted on).
+ * Best-effort like markLandOnChats. */
+export function clearLandOnChats(storage: Storage): void {
+  try {
+    storage.removeItem(LAND_ON_CHATS_KEY);
+  } catch {
+    // storage refused; no harm done.
+  }
 }

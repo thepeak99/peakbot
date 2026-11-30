@@ -631,7 +631,23 @@ async fn run(cli: Cli) -> Result<()> {
     let parse_ctx = ParseCtx {
         known_skills: &known_skills,
     };
-    let config = match Config::load(&boot_cwd, repo_mode, &parse_ctx) {
+
+    // Cloud-first config creation (P4): only eligible when web mode, not
+    // pinned, and no repo config exists. The shared loader handles both
+    // the load and the bootstrap in one call.
+    let repo_config_path = boot_cwd.join(".peakbot").join("config.yaml");
+    let allow_cloud_first = peakbot::boot::cloud_first_allowed(
+        mode == Mode::Web,
+        cli.profile.is_some(),
+        repo_config_path.exists(),
+    );
+    let config = match peakbot::boot::load_config_cloud_first(
+        &boot_cwd,
+        repo_mode,
+        &parse_ctx,
+        &config_dir,
+        allow_cloud_first,
+    ) {
         Ok(config) => config,
         Err(LoadError::Missing(path)) => {
             // §6.9: a windowed web session with no global file boots the

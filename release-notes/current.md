@@ -4,6 +4,10 @@ This file is the working draft for the next release. When a version is tagged, t
 
 ## Changes
 
+### Cloud Mode
+
+- **Cloud-first onboarding.** A fresh install with no config now starts in PeakBot Cloud instead of asking for a provider: on web, desktop, iOS and Android the first launch writes the built-in PeakBot Cloud config and shows the cloud sign-in screen, so a new device can be linked to your account straight away. After you sign in, the desktop and mobile apps restart into your chats; in a plain browser, restart PeakBot yourself to start chatting. An existing config is never touched — the cloud config is only created when there is no global config file, and a missing config starts this same cloud-first flow again.
+
 ### Developer Experience
 
 - Contributor guidance: `agents.md` now documents using `doc_search` to navigate the codebase by concept before falling back to broad manual searching, following hits with a targeted `file_read` because the source is authoritative, re-running `doc_index` on changed files or directories after editing indexed source, and skipping dependencies, generated files and build artifacts. The semantic index (`.peakbot/vectors.db`) stays local and git-ignored — it is never committed.

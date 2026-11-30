@@ -88,6 +88,8 @@ export interface Store {
 //
 // getSettings(convo?: string): Promise<SettingsMeta>
 //   GET /api/settings  (…?convo=<uuid> when given)
+//   `cloud_only` (P4): true when the loaded config has general.cloud set
+//   and no local profiles (a cloud-only config). False otherwise.
 // getConfig(scope: Scope, convo?: string): Promise<ConfigText>
 //   GET /api/config?scope=…&convo=…
 // validateConfig(scope: Scope, text: string, convo?: string): Promise<ValidateRes>
@@ -935,8 +937,17 @@ export type SetupPhase = "ready" | "guided" | "restart_pending";
 //   needs_setup also getConfig("global"). `children` (App → useAgent → /ws)
 //   is NOT mounted while needs_setup (the socket would 503); getSettings
 //   failure (404 old server, 403, network) ⇒ render children (never block
-//   the chat). `/setup` is an alias: with needs_setup it lands on the same
-//   guided FirstRun; with !needs_setup it renders children.
+//   the chat).
+//
+//   Boot phases (first match wins):
+//     - `cloud_only: true` (regardless of needs_setup) → mount CloudFirst.
+//       Covers both the initial no-config case and the post-restart case
+//       where the config has been written but the user hasn't logged in yet.
+//     - `needs_setup: false` → mount the chat App (children).
+//     - `needs_setup: true` and cloud_only false/absent → mount the guided
+//       FirstRun wizard.
+//   `/setup` is an alias: with needs_setup it lands on the same guided
+//   FirstRun; once configured it is just the chat.
 //   testids: `boot-loading` (while fetching), `setup-strip` (after Esc closes
 //   FirstRun: "PeakBot isn't configured yet — no provider or model is set
 //   up." or, when legacy_layout, "PeakBot couldn't migrate your old config"),

@@ -13,6 +13,9 @@ export interface ConfigErr {
 
 export interface SettingsMeta {
   needs_setup: boolean;
+  /** P4: true for cloud-only configs (no local profiles, general.cloud set).
+   *  Optional — older servers omit it ⇒ the SPA treats it as false. */
+  cloud_only?: boolean;
   legacy_layout: boolean;
   migrate_error: string | null;
   settings_available: boolean;

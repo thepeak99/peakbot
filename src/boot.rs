@@ -8,15 +8,94 @@
 //! process gets, how bind, token and TLS resolve, and what a broken config
 //! means (the CLI exits; the phone shows setup).
 
-use crate::config::Config;
-use crate::config::resolve::Home;
+use crate::config::resolve::{Config, Home, LoadError, ParseCtx, RepoMode};
 use crate::ui::web::settings::{SettingsBoot, TokenSource};
 use crate::ui::{WebUi, build_models_snapshot};
 use crate::{ConversationStorage, FileStorage, McpServerHandle, SessionDeps, ShellKind};
 use crate::{SkillRegistry, attachments::UploadStore};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+/// The exact bytes created on a cloud-first first boot when the global
+/// config is missing (P4). A minimal cloud-only config with no local
+/// profiles — the phone boots as a controller, not an agent host.
+pub const CLOUD_FIRST_CONFIG: &str =
+    "general:\n  cloud:\n    relay: https://cloud.shifu.sh\n    ca: system\n";
+
+/// Whether cloud-first config creation is allowed for this boot. Allowed
+/// only when the boot is in web mode, not `--profile`-pinned, and no repo
+/// `.peakbot/config.yaml` exists. TUI/stdio, pinned boots, and boots with
+/// a repo config must not trigger creation.
+pub fn cloud_first_allowed(web_mode: bool, pinned: bool, repo_config_exists: bool) -> bool {
+    web_mode && !pinned && !repo_config_exists
+}
+
+/// Create `<config_dir>/config.yaml` with the exact [`CLOUD_FIRST_CONFIG`]
+/// bytes and mode 0600. Create-only via `O_CREAT | O_EXCL` (`create_new`):
+/// an existing file is left untouched and a concurrent creator loses with
+/// `AlreadyExists` (a no-op); any other error propagates. Missing parent
+/// directories are created first.
+pub fn write_cloud_first_config(config_dir: &Path) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let final_path = config_dir.join("config.yaml");
+
+    std::fs::create_dir_all(config_dir)?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = match opts.open(&final_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    file.write_all(CLOUD_FIRST_CONFIG.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Load the global config, bootstrapping the cloud-first config if it is
+/// missing and `allow_bootstrap` is true.
+///
+/// This is the shared loader that both the host CLI and the Local edition
+/// embed call. On a Missing error with allow_bootstrap, it writes
+/// `CLOUD_FIRST_CONFIG` atomically and reloads. If creation or reload
+/// fails, it returns the ORIGINAL Missing error so existing NeedsSetup
+/// handling remains the fallback.
+pub fn load_config_cloud_first(
+    boot_cwd: &Path,
+    repo_mode: RepoMode,
+    parse_ctx: &ParseCtx<'_>,
+    config_dir: &Path,
+    allow_bootstrap: bool,
+) -> Result<Config, LoadError> {
+    let global_path = config_dir.join("config.yaml");
+
+    // Try loading first (file may already exist).
+    match Config::load_from_path(&global_path, boot_cwd, repo_mode, parse_ctx) {
+        Ok(config) => Ok(config),
+        Err(LoadError::Missing(path)) if allow_bootstrap => {
+            // Bootstrap: write the cloud-first config, then reload.
+            if write_cloud_first_config(config_dir).is_err() {
+                return Err(LoadError::Missing(path));
+            }
+            match Config::load_from_path(&global_path, boot_cwd, repo_mode, parse_ctx) {
+                Ok(config) => Ok(config),
+                Err(_) => Err(LoadError::Missing(path)),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
 
 /// Build the deps every session is created from: the loaded config plus
 /// the process-wide pieces the caller resolved, with the conversation
