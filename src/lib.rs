@@ -1337,10 +1337,21 @@ impl AgentRunner {
         // Drop the bg notify sender so the bridge wakes and exits.
         if let Some(sm) = self.state_manager.as_ref() {
             // Answer the in-flight tool call, if any, before teardown.
-            sm.close_interrupted_tool_call();
+            let repaired = sm.close_interrupted_tool_call();
             sm.detach_bg_notify();
             // Kill any still-running bg processes before tearing down.
             sm.clear_bg();
+            // Controlled teardown: the aborted turn never reached `end_turn`,
+            // so its transcript is still only in memory. Persist exactly when
+            // there is something that would otherwise be lost — `is_running`
+            // covers a turn *or a slash command in flight* — or when a repair
+            // landed. This is the last chance for those rows: after teardown
+            // they are gone. An idle teardown writes nothing.
+            if (repaired || sm.is_running())
+                && let Err(e) = sm.flush_conversation(true)
+            {
+                tracing::error!("Failed to save the conversation at teardown: {e}");
+            }
         }
         bg_bridge_handle.abort();
     }
@@ -3215,9 +3226,9 @@ impl AgentRunner {
         let Some(synthetic) = sm.drain_bg_output_into_synthetic_turn() else {
             return;
         };
-        // Persist the synthetic message with the bg discriminator so
+        // Record the synthetic message with the bg discriminator so
         // /load restores it with the right styling and proc-id
-        // provenance.
+        // provenance. It reaches disk at this turn's `end_turn`.
         sm.add_user_message_from_background(synthetic.text.clone(), synthetic.proc_ids.clone());
         // The turn seam (notify PR-B): the synthetic turn is a Background
         // turn; its end publishes a second `TurnEnd` right after the user's.
@@ -3555,11 +3566,18 @@ impl AgentRunner {
                 }
             }
             "/save" => {
-                // Explicit save via StateManager
+                // Explicit save via StateManager; report the real outcome —
+                // never claim a failed flush is durable.
                 if let Some(sm) = state_manager {
-                    sm.save_conversation();
-                    if let Some(conv) = sm.get_current_conversation() {
-                        sm.add_system_message(format!("Conversation saved: {}", conv.name));
+                    match sm.save_conversation() {
+                        Ok(()) => {
+                            if let Some(conv) = sm.get_current_conversation() {
+                                sm.add_system_message(format!("Conversation saved: {}", conv.name));
+                            }
+                        }
+                        Err(e) => {
+                            sm.add_system_message(format!("❌ Failed to save conversation: {e}"));
+                        }
                     }
                 } else {
                     tracing::warn!("State manager not available for /save command");
@@ -4779,6 +4797,137 @@ profiles:
         assert!(
             sm.get_current_conversation_id().is_none(),
             "failed /load must leave current conversation untouched"
+        );
+    }
+
+    /// Saves succeed until `fail_saves()` is armed — lets a test fail one
+    /// boundary write without breaking fixture setup or reads.
+    #[derive(Default)]
+    struct FailOnDemandStorage {
+        inner: crate::storage::InMemoryStorage,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl FailOnDemandStorage {
+        fn fail_saves(&self) {
+            self.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl crate::storage::ConversationStorage for FailOnDemandStorage {
+        fn save(&self, conversation: &crate::conversation::Conversation) -> anyhow::Result<()> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("simulated save failure"));
+            }
+            self.inner.save(conversation)
+        }
+
+        fn load(&self, id: uuid::Uuid) -> anyhow::Result<crate::conversation::Conversation> {
+            self.inner.load(id)
+        }
+
+        fn list(&self) -> anyhow::Result<Vec<crate::conversation::ConversationSummary>> {
+            self.inner.list()
+        }
+
+        fn delete(&self, id: uuid::Uuid) -> anyhow::Result<()> {
+            self.inner.delete(id)
+        }
+
+        fn exists(&self, id: uuid::Uuid) -> bool {
+            self.inner.exists(id)
+        }
+    }
+
+    /// `/load` of the conversation already open must not announce a load that
+    /// did not happen: a failed outgoing flush refuses the no-op reload, the
+    /// command reports the error, and the live rows stay put.
+    #[tokio::test]
+    async fn same_id_load_flush_failure_reports_failure_not_loaded() {
+        use crate::conversation::Conversation;
+        use crate::storage::ConversationStorage;
+
+        let storage = Arc::new(FailOnDemandStorage::default());
+        let mut conv = Conversation::new(
+            "Current".to_string(),
+            "openrouter".to_string(),
+            "anthropic/claude-3.7-sonnet".to_string(),
+            String::new(),
+        );
+        conv.add_user_message("live user message".to_string());
+        storage.save(&conv).expect("seed save");
+        let id = conv.id;
+
+        let sm = StateManager::new_arc_with_storage(storage.clone());
+        sm.load_conversation(id).expect("initial load");
+        sm.add_assistant_message("live reply".to_string());
+
+        storage.fail_saves();
+        let config = test_config();
+        AgentRunner::process_command_internal(&format!("/load {id}"), &Some(sm.clone()), &config)
+            .await;
+
+        let body = last_system_msg(&sm);
+        assert!(
+            body.contains("Failed to load conversation"),
+            "a refused reload must report the failure, got:\n{body}"
+        );
+        assert!(
+            !body.contains("Loaded conversation"),
+            "a refused reload must never announce success, got:\n{body}"
+        );
+        assert!(
+            sm.get_state()
+                .chat
+                .messages
+                .iter()
+                .any(|m| m.content == "live reply"),
+            "the refused reload must preserve the live rows"
+        );
+    }
+
+    /// `/rename` completes in memory even when the save fails: the command
+    /// reports the rename, the save failure is a warning, and the user never
+    /// sees `❌ Failed to rename` for a rename that did happen.
+    #[tokio::test]
+    async fn rename_save_failure_still_reports_the_rename() {
+        let storage = Arc::new(FailOnDemandStorage::default());
+        let sm = StateManager::new_arc_with_storage(storage.clone());
+        sm.create_conversation(
+            "Original".to_string(),
+            "openrouter".to_string(),
+            "anthropic/claude-3.7-sonnet".to_string(),
+            String::new(),
+        );
+        sm.add_user_message("hello".to_string());
+
+        storage.fail_saves();
+        let config = test_config();
+        AgentRunner::process_command_internal("/rename New Name", &Some(sm.clone()), &config).await;
+
+        let body = last_system_msg(&sm);
+        assert!(
+            body.contains("Conversation renamed to: New Name"),
+            "a completed rename must be reported as such, got:\n{body}"
+        );
+        assert!(
+            !body.contains("Failed to rename"),
+            "a save failure must not be reported as a failed rename, got:\n{body}"
+        );
+        assert_eq!(
+            sm.get_current_conversation()
+                .expect("conversation exists")
+                .title
+                .as_deref(),
+            Some("New Name"),
+            "the rename stays in memory"
+        );
+        assert!(
+            sm.get_state().chat.messages.iter().any(|m| {
+                matches!(m.role, crate::ui::MessageRole::System)
+                    && m.content.contains("Failed to save")
+            }),
+            "the save failure must be reported as a warning"
         );
     }
 
@@ -7345,9 +7494,10 @@ headers:
             }
         });
 
-        // Mint the per-turn token exactly as production does (the agent_loop
-        // UserMessage arm) so the turn binds the token Stop will cancel.
-        sm.set_running(true);
+        // Open the turn exactly as production does (the agent_loop
+        // UserMessage arm: `begin_turn` records the source and mints the
+        // per-turn token Stop will cancel).
+        sm.begin_turn(crate::notify::TurnSource::User);
 
         let current_turn = sm
             .build_current_turn_message()
@@ -7394,6 +7544,8 @@ headers:
             result == crate::notify::TurnOutcome::Stopped,
             "a cancelled turn must report Stopped"
         );
+        // Mirror the controller: close the turn, which flushes the boundary.
+        sm.end_turn(result);
 
         // The orchestrator lane's last row is the synthesized answer.
         let msgs = sm.get_state().chat.messages;
@@ -9443,7 +9595,12 @@ headers:
                 "the flag is reset at turn end"
             );
 
-            // The real result is persisted (survives reload).
+            // The real result is persisted (survives reload). The row is
+            // written through the async event pump, so it can land after the
+            // turn-boundary flush; late rows persist at the next boundary —
+            // simulated here with the same primitive (/save) the user or the
+            // next turn would trigger.
+            rig.sm.save_conversation().expect("save conversation");
             let id = rig
                 .sm
                 .get_current_conversation_id()

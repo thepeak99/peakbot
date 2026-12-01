@@ -111,7 +111,7 @@ fn compaction_epoch_is_persisted_with_the_rewritten_history() {
         summary: "summary".to_string(),
         boundary: 3,
     });
-    sm.save_conversation();
+    sm.save_conversation().expect("save conversation");
 
     let loaded = store.load(id).expect("load after save");
     assert_ne!(

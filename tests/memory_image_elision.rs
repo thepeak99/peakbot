@@ -117,6 +117,8 @@ fn subagent_view_image_add_is_elided_in_state_and_on_disk_with_ref() {
     );
     assert_eq!(row.images, vec![r.clone()]);
 
+    // Rows reach disk at a persistence boundary; snapshot explicitly here.
+    sm.save_conversation().expect("save conversation");
     let disk = disk_json(&dir, id);
     let persisted = persisted_row(&disk, "img-1");
     let raw_marker = "A".repeat(10_000);
@@ -162,6 +164,8 @@ fn live_orchestrator_view_image_stays_raw_and_persists_its_ref_across_reload() {
     );
     assert_eq!(row.images, vec![r.clone()]);
 
+    // Rows reach disk at a persistence boundary; snapshot explicitly here.
+    sm.save_conversation().expect("save conversation");
     let disk = disk_json(&dir, id);
     let persisted = persisted_row(&disk, "img-live");
     assert_eq!(

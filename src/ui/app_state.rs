@@ -1662,24 +1662,12 @@ pub struct ConversationState {
 
     /// Model used
     pub model: String,
-
-    /// Message count
-    pub message_count: usize,
-
-    /// Last updated timestamp
-    pub updated_at: DateTime<Local>,
 }
 
 impl ConversationState {
     /// Create a new ConversationState
     pub fn new(id: String, name: String, model: String) -> Self {
-        Self {
-            id,
-            name,
-            model,
-            message_count: 0,
-            updated_at: Local::now(),
-        }
+        Self { id, name, model }
     }
 }
 

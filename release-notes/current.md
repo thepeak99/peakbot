@@ -4,6 +4,10 @@ This file is the working draft for the next release. When a version is tagged, t
 
 ## Changes
 
+### Performance
+
+- Conversation saving no longer rewrites the whole JSON file on every message, tool call and tool result. The live transcript stays in memory and is snapshotted once per turn — and again when you load a conversation, start a new one (including switching model or folder) or compact — so long tool-heavy turns stop hammering the disk. The conversation's first message still saves immediately (so a new chat appears in the list), and `/save`, rename and generated titles still write on demand. Tool rows that arrive just after a turn's snapshot are written with the next save. A failed save shows a visible warning; a later save retries the full snapshot while the rows are still in memory, but switching conversations or shutting down is the last chance for them. Closing PeakBot cleanly persists the in-flight turn where teardown runs; a hard kill leaves the last successful snapshot.
+
 ### Cloud Mode
 
 - **Cloud-first onboarding.** A fresh install with no config now starts in PeakBot Cloud instead of asking for a provider: on web, desktop, iOS and Android the first launch writes the built-in PeakBot Cloud config and shows the cloud sign-in screen, so a new device can be linked to your account straight away. After you sign in, the desktop and mobile apps restart into your chats; in a plain browser, restart PeakBot yourself to start chatting. An existing config is never touched — the cloud config is only created when there is no global config file, and a missing config starts this same cloud-first flow again.
