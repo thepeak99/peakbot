@@ -261,10 +261,10 @@ async fn sub_agent_hook_does_not_stage_onto_orchestrator_rows() {
 /// `sync_to_conversation` AND `sync_from_conversation`, and pins the
 /// round-trip exactly.
 ///
-/// The save side uses `sync_to_conversation` (called automatically from
-/// `add_tool_call → persist_current`) plus `sm.get_current_conversation()`
-/// to read the populated Conversation; the load side uses
-/// `sync_from_conversation` (called from `load_conversation`).
+/// The save side uses `sync_to_conversation` (via the persistence primitive:
+/// an explicit `save_conversation` here, a turn boundary in production) plus
+/// `sm.get_current_conversation()` to read the populated Conversation; the
+/// load side uses `sync_from_conversation` (called from `load_conversation`).
 /// Per the repo rule: symmetric persist/restore are audited together.
 #[test]
 fn tool_call_thinking_survives_conversation_roundtrip() {
@@ -320,7 +320,8 @@ fn tool_call_thinking_survives_conversation_roundtrip() {
     );
 
     // ── Save half: serialize the Conversation to JSON. ──────────────────
-    // add_tool_call already ran sync_to_conversation via persist_current.
+    // Rows reach the conversation at a persistence boundary; snapshot now.
+    sm.save_conversation().expect("save conversation");
     let conv: Conversation = sm
         .get_current_conversation()
         .expect("a current conversation must be set after create_conversation");
@@ -623,6 +624,8 @@ fn response_id_round_trips_through_save_and_load() {
     );
 
     // ── Persist the current conversation. ──────────────────────────────
+    // Rows reach the conversation at a persistence boundary; snapshot now.
+    sm.save_conversation().expect("save conversation");
     let conv_id = sm
         .get_current_conversation_id()
         .expect("conversation must be created");

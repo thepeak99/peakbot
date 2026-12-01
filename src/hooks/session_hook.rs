@@ -316,7 +316,8 @@ impl SessionStats {
     /// `force_compact_makes_needs_compaction_return_false`.
     ///
     /// Also zeroes `total_input_tokens` — the LAST-request value (not the
-    /// cumulative sum), which `persist_current` writes and `restore` re-seeds
+    /// cumulative sum), which `flush_conversation` writes (via
+    /// `sync_to_conversation`) and `restore` re-seeds
     /// the gate from on `/load`. Left stale, it would resurrect the
     /// pre-compaction meter on reload. And bumps the generation so a usage
     /// event for a pre-compaction request, processed late, books its tokens

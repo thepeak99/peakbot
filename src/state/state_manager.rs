@@ -533,7 +533,11 @@ impl StateManager {
             true
         };
         if landed {
-            self.save_conversation();
+            if let Err(e) = self.save_conversation() {
+                // Fire-and-forget title upgrade: the next boundary retries
+                // the full snapshot; no user-visible warning for a title.
+                tracing::error!("Failed to persist the definitive title: {e}");
+            }
             self.mirror_conversation_to_state();
         }
     }
@@ -546,7 +550,10 @@ impl StateManager {
                 let result = cm.estimate_compaction(&messages, plan.boundary);
                 if result.num_discarded > 0 {
                     self.apply_compaction(&plan);
-                    if let Err(e) = self.persist_current() {
+                    // Compaction is an explicit lifecycle save: the plan is
+                    // applied to the live transcript, so snapshot immediately
+                    // rather than waiting for the turn boundary.
+                    if let Err(e) = self.flush_conversation(false) {
                         tracing::error!("Failed to persist after compaction: {}", e);
                     }
                     Some(result)
@@ -691,7 +698,7 @@ impl StateManager {
 
         // A compaction rewrites the whole wire sequence, so every cursor built
         // from the old base must be rejected. Persisted with the messages by
-        // `run_compaction`'s `persist_current` immediately after this returns.
+        // `run_compaction`'s `flush_conversation` immediately after this returns.
         let epoch = {
             let mut guard = self.current_conversation.lock().unwrap();
             guard.as_mut().map(|conv| {
@@ -791,7 +798,7 @@ impl StateManager {
     }
 
     /// Sync stats to AppState. Lock order: stats → state (load-bearing — see
-    /// `add_request_and_persist_current_do_not_deadlock` regression test).
+    /// `add_request_and_flush_conversation_do_not_deadlock` regression test).
     pub(crate) fn sync_stats_to_ui(&self) {
         // Snapshot under stats lock, release before acquiring state.write.
         let (input, output, calls, cost, last_input, lanes) = {
@@ -966,7 +973,7 @@ impl StateManager {
 
     /// Sync todo list to UI state. Lock order: `todo_list` → `state`
     /// (load-bearing — `todo_list` is a leaf; see
-    /// `update_todo_and_persist_current_do_not_deadlock`). Snapshots under
+    /// `update_todo_and_flush_conversation_do_not_deadlock`). Snapshots under
     /// the `todo_list` lock and releases it before acquiring `state.write`,
     /// mirroring `sync_stats_to_ui`.
     fn sync_todo_to_ui(&self) {
@@ -1125,23 +1132,33 @@ impl StateManager {
     /// baseline: chat history, session stats, todo list, background
     /// processes, and the foreground bash panel.
     ///
-    /// This is the single source of truth for "start fresh" — `/new`,
-    /// `/model`, and `/cd` all call it so a new surface added here (a
-    /// future panel, a counter) can never be forgotten by one of them.
+    /// This is the single source of truth for "start fresh" — every reset/swap
+    /// verb (`/new`, `/model`, `/cd`, …) calls it, so a new surface added here
+    /// (a future panel, a counter) can never be forgotten by one of them.
     /// It deliberately does NOT create the new conversation or emit the
     /// announcement banner — those differ per command (name, wire id,
     /// wording) and stay at the call site.
+    ///
+    /// The outgoing conversation is flushed **before** `clear_chat` erases the
+    /// only copy of its rows. This is a **last-chance** write: unlike a turn
+    /// boundary, nothing can retry those rows after the clear, so a failure
+    /// here is unrecoverable. It is reported after the clear, so the warning
+    /// lands in the fresh chat instead of vanishing with the old one.
     ///
     /// `clear_bg` is idempotent on an empty registry, so callers that
     /// must kill bg earlier for ordering reasons (e.g. `/cd` before its
     /// session-cwd flip on `state_manager.session_cwd`) may still call
     /// this safely.
     pub fn reset_conversation_state(&self) {
+        let flush_error = self.flush_conversation(true).err();
         self.clear_chat();
         self.reset_stats();
         self.clear_all_todos();
         self.clear_bg();
         self.reset_bash_panel();
+        if let Some(e) = flush_error {
+            self.report_save_failure("the previous conversation", &e);
+        }
     }
 
     /// Set whether a slash command (not an agent turn) is running.
@@ -1206,17 +1223,33 @@ impl StateManager {
         self.set_running(true);
     }
 
-    /// Close the open turn: `set_running(false)`, then publish one `TurnEnd`
-    /// iff a turn was begun. Without an open turn it only clears the flag
-    /// (a panic in a command lands here).
+    /// Close the open turn: flush the transcript, `set_running(false)`, then
+    /// publish one `TurnEnd` iff a turn was begun.
+    ///
+    /// Order is load-bearing: taking `open_turn` first keeps a command backstop
+    /// (a panic with no turn open) from writing anything; the flush runs before
+    /// the event so a consumer that reloads the conversation on receipt sees
+    /// the complete turn. This boundary makes **one** save attempt — it is the
+    /// turn's one coalesced write, not the turn's only save (the opening user
+    /// message, compaction, and a title/rename write on their own boundaries).
+    /// The snapshot is whole, so rows left unsaved earlier in the turn ride
+    /// along; rows the async event pump adds *after* this snapshot (a late tool
+    /// result) land at the next boundary. `end_turn` is a snapshot at an
+    /// instant, not a barrier on the event channel.
     pub fn end_turn(&self, outcome: crate::notify::TurnOutcome) {
+        let Some(source) = self.open_turn.lock().unwrap().take() else {
+            // No turn was open (command backstop): never flush, but still
+            // clear the flag the command set.
+            self.set_running(false);
+            return;
+        };
+        if let Err(e) = self.flush_conversation(true) {
+            self.report_save_failure("this conversation", &e);
+        }
         // I2: state first — a consumer that reacts by reading state (e.g.
         // `GET /api/conversations` `running`) sees the turn ended by the
         // time the event arrives.
         self.set_running(false);
-        let Some(source) = self.open_turn.lock().unwrap().take() else {
-            return;
-        };
         let Some(tx) = self.turn_ends.clone() else {
             return;
         };
@@ -1669,7 +1702,7 @@ impl StateManager {
     /// **Lock rule:** the conversation guard is taken and released before the
     /// state guard. Holding both would invert the `state → current_conversation`
     /// order the persist path uses and deadlock (see
-    /// `set_selection_and_persist_current_do_not_deadlock`).
+    /// `set_selection_and_flush_conversation_do_not_deadlock`).
     pub fn set_selection(&self, selection: crate::config::resolve::Selection) {
         if let Some(conv) = self.current_conversation.lock().unwrap().as_mut() {
             conv.agent = Some(selection.agent.clone());
@@ -1717,16 +1750,19 @@ impl StateManager {
     /// Mirror the current conversation's identity into `AppState.conversation`
     /// so Views (the web UI) can read the live conversation id — the sticky
     /// `?convo=` URL binding depends on it. Derived truth, refreshed at every
-    /// identity change (create / load). `None` when no conversation is set.
+    /// identity/title change (create / load / provisional title / rename).
+    /// `None` when no conversation is set.
+    ///
+    /// Only eager fields are mirrored: message rows and metadata are
+    /// flush-time projections of `AppState.chat`, so a count or timestamp
+    /// here would go stale between boundaries.
     fn mirror_conversation_to_state(&self) {
         let current = self.current_conversation.lock().unwrap().as_ref().map(|c| {
-            let mut cs = crate::ui::app_state::ConversationState::new(
+            let cs = crate::ui::app_state::ConversationState::new(
                 c.id.to_string(),
                 c.title.clone().unwrap_or_else(|| c.name.clone()),
                 c.model.clone(),
             );
-            cs.message_count = c.messages.len();
-            cs.updated_at = c.updated_at.with_timezone(&chrono::Local);
             (cs, c.history_epoch)
         });
         let (meta, history_epoch) = current.map(|(m, e)| (Some(m), e)).unwrap_or((None, 0));
@@ -1776,10 +1812,42 @@ impl StateManager {
         self.storage.as_ref().and_then(|s| s.list().ok())
     }
 
-    /// Load a conversation by ID into current
+    /// Load a conversation by ID into current.
+    ///
+    /// Target first, then flush: a failed load leaves the outgoing
+    /// conversation's live rows untouched and unsaved (no partial-state
+    /// teardown), while a successful load snapshots the outgoing chat before
+    /// `sync_from_conversation` overwrites it.
+    ///
+    /// Failure handling is deliberately asymmetric:
+    ///
+    /// - **same id** (`/load` on the conversation already open — a no-op
+    ///   reload): requires the outgoing flush to succeed, then re-reads and
+    ///   swaps that snapshot in (the first read predates the flush), so
+    ///   `/load <current>` restores the durable transcript and epoch instead of
+    ///   rolling the live chat back. A failed flush refuses the reload and
+    ///   returns the flush error: nothing was swapped, the live rows are still
+    ///   the only copy, a later boundary can retry them, and the caller cannot
+    ///   announce a load that did not happen.
+    /// - **different id**: a failed flush is reported *after* the swap so the
+    ///   warning survives in the loaded chat, and the load proceeds to the
+    ///   target. The swap drops the outgoing rows from memory, so that flush
+    ///   was the last chance for them — a failure there is unrecoverable.
     pub fn load_conversation(&self, id: Uuid) -> anyhow::Result<()> {
         if let Some(ref storage) = self.storage {
             let conv = storage.load(id)?;
+            let flush_error = self.flush_conversation(true).err();
+            let conv = if self.get_current_conversation_id() == Some(id) {
+                if let Some(e) = flush_error {
+                    // Refusing the reload keeps the live rows; return the error
+                    // so `/load` reports a failure instead of "Loaded".
+                    self.report_save_failure("the previous conversation", &e);
+                    return Err(e);
+                }
+                storage.load(id)?
+            } else {
+                conv
+            };
             *self.current_conversation.lock().unwrap() = Some(conv);
             self.sync_from_conversation();
             // Restore the saved selection so a resumed conversation rebuilds
@@ -1817,6 +1885,9 @@ impl StateManager {
             // Publish the loaded conversation's identity so the web URL
             // binding (`?convo=`) reflects the resumed conversation.
             self.mirror_conversation_to_state();
+            if let Some(e) = flush_error {
+                self.report_save_failure("the previous conversation", &e);
+            }
         }
         Ok(())
     }
@@ -1900,33 +1971,77 @@ impl StateManager {
         *self.current_conversation.lock().unwrap() = None;
     }
 
-    /// Save the current conversation to storage.
+    /// Save the current conversation to storage — the explicit `/save` path
+    /// (and the title / rename writers). Returns the storage error instead of
+    /// swallowing it so a caller can tell the user the snapshot is not durable.
     ///
-    /// Implementation note: must NOT hold `current_conversation.lock()`
-    /// while calling `sync_to_conversation()`, because `sync_to_conversation`
-    /// re-locks the same `Mutex` and `std::sync::Mutex` is non-reentrant
-    /// (the previous `if let (Some(storage), Some(conv)) = (..., self.current_conversation.lock().unwrap().as_mut())`
-    /// pattern held the guard across the entire if-let body and deadlocked
-    /// on the inner sync call). Sync first, then lock to bump timestamp +
-    /// hand the borrow to storage.
-    pub fn save_conversation(&self) {
-        // Sync chat + stats into the conversation BEFORE taking the lock.
-        self.sync_to_conversation();
-        if let (Some(storage), Some(conv)) = (
-            self.storage.as_ref(),
-            self.current_conversation.lock().unwrap().as_mut(),
-        ) {
-            conv.updated_at = chrono::Utc::now();
-            if let Err(e) = storage.save(conv) {
-                tracing::error!("Failed to save conversation: {}", e);
-            }
+    /// Lock discipline lives in [`Self::flush_conversation`]: sync first, then
+    /// lock; never call `sync_to_conversation` under `current_conversation`.
+    pub fn save_conversation(&self) -> anyhow::Result<()> {
+        self.flush_conversation(false)
+    }
+
+    /// The single persistence primitive: project the live `AppState` (chat,
+    /// stats, todos) into `current_conversation`, then `storage.save`.
+    ///
+    /// `skip_if_empty` is for lifecycle boundaries (`end_turn`, `/load`, and
+    /// every reset/swap verb through [`Self::reset_conversation_state`], plus
+    /// teardown): a conversation with no message rows is not worth a file, so
+    /// a never-used conversation stays off disk. Explicit saves pass `false`.
+    ///
+    /// Errors are returned, not swallowed — boundary callers log *and* surface
+    /// a System warning while a chat is live. There is no retry loop, and retry
+    /// is only possible while the live rows survive: a later boundary snapshots
+    /// the whole current state again, so a turn-boundary failure can be made
+    /// good by the next one. Clearing/swapping/teardown boundaries
+    /// ([`Self::reset_conversation_state`], a cross-id `/load`, controlled
+    /// teardown) are **last-chance** writes — after the clear or swap the
+    /// outgoing rows are gone, so a failure there is unrecoverable.
+    pub(crate) fn flush_conversation(&self, skip_if_empty: bool) -> anyhow::Result<()> {
+        // Decide emptiness from the live chat BEFORE projecting: syncing an
+        // empty chat into `current_conversation` would clobber the rows of a
+        // conversation that was just flushed and cleared (the `/new` → reload
+        // path), and a skipped boundary must not mutate the projection.
+        if skip_if_empty
+            && !self
+                .state
+                .read()
+                .unwrap()
+                .chat
+                .messages
+                .iter()
+                .any(|m| m.role != crate::ui::app_state::MessageRole::System)
+        {
+            return Ok(());
         }
+        // Sync chat + stats into the conversation BEFORE taking the lock
+        // (`std::sync::Mutex` is non-reentrant; sync re-locks it).
+        self.sync_to_conversation();
+        let guard = self.current_conversation.lock().unwrap();
+        let Some(conv) = guard.as_ref() else {
+            return Ok(());
+        };
+        let Some(storage) = self.storage.as_ref() else {
+            return Ok(());
+        };
+        storage.save(conv)
+    }
+
+    /// Report a failed persistence attempt: a log line for the operator and a
+    /// System row for the user. The row is presentation-only (System rows are
+    /// never synced), so it cannot become part of the snapshot. Borrows the
+    /// error so a caller that also returns it does not lose the message.
+    fn report_save_failure(&self, what: &str, e: &anyhow::Error) {
+        tracing::error!("Failed to save {what}: {e}");
+        self.add_system_message(format!("⚠ Failed to save {what}: {e}"));
     }
 
     /// Delete a conversation by ID
     pub fn delete_conversation(&self, id: Uuid) -> anyhow::Result<()> {
         if let Some(ref storage) = self.storage {
-            // If deleting current conversation, clear it
+            // If deleting current conversation, clear it. No pre-flush: the
+            // caller is discarding the conversation, so pending rows die with
+            // it rather than being written on the way out.
             if self.get_current_conversation_id() == Some(id) {
                 self.clear_current_conversation();
                 self.clear_chat();
@@ -2011,20 +2126,27 @@ impl StateManager {
     ///
     /// Sets the `title` field (which takes precedence in the `/conversations`
     /// listing) rather than the creation `name`, so the change is immediately
-    /// visible. Persists the conversation and updates `updated_at`.
+    /// visible, and `/rename` is terminal: a definitive title, so the LLM
+    /// upgrade can never overwrite the user's name.
+    ///
+    /// Returns `Err` only when there is nothing to rename (no current
+    /// conversation). The rename itself is already complete in memory once
+    /// the title is set, so a failed save is reported as a warning via
+    /// [`Self::report_save_failure`] — never as a failed rename, and the new
+    /// title stays.
     pub fn rename_conversation(&self, name: String) -> anyhow::Result<()> {
         {
             let mut guard = self.current_conversation.lock().unwrap();
             if let Some(ref mut conv) = *guard {
-                // /rename is terminal: a definitive title, so the LLM
-                // upgrade can never overwrite the user's name.
                 conv.set_definitive_title(name);
             } else {
                 return Err(anyhow::anyhow!("No current conversation"));
             }
             drop(guard);
         }
-        self.save_conversation();
+        if let Err(e) = self.save_conversation() {
+            self.report_save_failure("the renamed conversation", &e);
+        }
         self.mirror_conversation_to_state();
         Ok(())
     }
@@ -2203,47 +2325,44 @@ impl StateManager {
         }
     }
 
-    /// Persist the current conversation to storage
-    fn persist_current(&self) -> anyhow::Result<()> {
-        self.sync_to_conversation();
-        let guard = self.current_conversation.lock().unwrap();
-        if let Some(conv) = guard.as_ref()
-            && let Some(storage) = self.storage.as_ref()
-        {
-            storage.save(conv)?;
-        }
-        Ok(())
-    }
-
-    /// Persist a user turn, stamping the provisional title when this turn is
-    /// the conversation's opening one (no title yet, no persisted transcript).
-    /// Mirrors into `AppState` only when a stamp landed, and only after
-    /// persist, so the broadcast carries the fresh message_count.
-    fn persist_user_turn(&self, mut provisional: Option<String>) {
+    /// Save a conversation's **opening** user message — the one kick that
+    /// gives a fresh conversation a file (and a provisional title) in the
+    /// list before its first turn ends. `messages` is the persisted
+    /// projection, so an empty one marks the opening message; every later
+    /// mutation is deferred to the turn boundary.
+    ///
+    /// Mirrors into `AppState` only when a title stamp landed, so the
+    /// broadcast carries the fresh name.
+    fn persist_opening_user_turn(&self, mut provisional: Option<String>) {
         let stamped = {
             let mut guard = self.current_conversation.lock().unwrap();
-            let mut stamped = false;
-            if let Some(conv) = guard.as_mut()
-                && conv.title.is_none()
-                && conv.messages.is_empty()
-                && let Some(text) = provisional.take()
-            {
-                conv.set_provisional_title(text);
-                stamped = true;
+            let Some(conv) = guard.as_mut() else {
+                return;
+            };
+            if !conv.messages.is_empty() {
+                return;
             }
-            stamped
+            match (conv.title.is_none(), provisional.take()) {
+                (true, Some(text)) => {
+                    conv.set_provisional_title(text);
+                    true
+                }
+                _ => false,
+            }
         };
-        if let Err(e) = self.persist_current() {
-            tracing::error!("Failed to persist user message: {}", e);
+        if let Err(e) = self.flush_conversation(false) {
+            self.report_save_failure("this conversation", &e);
         }
         if stamped {
             self.mirror_conversation_to_state();
         }
     }
 
-    // ── Message Methods with Persistence ───────────────────────────────────────
+    // ── Message Methods (turn-boundary persistence) ─────────────────────────────
 
-    /// Add a user message to chat and persist.
+    /// Add a user message to chat. The conversation's opening message also
+    /// saves immediately (provisional title + list visibility); every later
+    /// row waits for the turn boundary.
     ///
     /// Compaction is **NOT** triggered here. The `SessionHook::on_completion_call`
     /// gate (mid-loop) is the right boundary — it fires immediately before
@@ -2255,20 +2374,17 @@ impl StateManager {
         let provisional = provisional_title(&content);
         let msg = ChatMessage::user(content);
         self.update_chat(msg);
-        self.persist_user_turn(provisional);
+        self.persist_opening_user_turn(provisional);
     }
 
     /// Add a synthetic user message produced by the `bash_bg` drain seam.
     /// Persisted with `MessageSource::Background { proc_ids }` so the
     /// renderer can style the row and the transcript records which
-    /// background processes contributed.
+    /// background processes contributed. Written to disk at the turn boundary.
     pub fn add_user_message_from_background(&self, content: String, proc_ids: Vec<u32>) {
         self.reset_turn_state();
         let msg = ChatMessage::user_from_background(content, proc_ids);
         self.update_chat(msg);
-        if let Err(e) = self.persist_current() {
-            tracing::error!("Failed to persist bg synthetic user message: {}", e);
-        }
     }
 
     /// Add a user message carrying file attachments.
@@ -2285,7 +2401,7 @@ impl StateManager {
         let provisional = provisional_title(&content);
         let msg = ChatMessage::user_with_attachments(content, attachments);
         self.update_chat(msg);
-        self.persist_user_turn(provisional);
+        self.persist_opening_user_turn(provisional);
     }
 
     /// One place builds the assistant ChatMessage, so a new field can never be
@@ -2314,9 +2430,6 @@ impl StateManager {
             msg.thinking = thinking;
         }
         self.update_chat(msg);
-        if let Err(e) = self.persist_current() {
-            tracing::error!("Failed to persist assistant message: {}", e);
-        }
     }
 
     /// Reset per-turn state at a user-turn boundary. (Was `begin_turn`; renamed
@@ -2325,7 +2438,7 @@ impl StateManager {
         self.clear_response_thinking();
     }
 
-    /// Add an assistant message to chat and persist.
+    /// Add an assistant message to chat.
     ///
     /// A blank reply is not a message: trim-empty content pushes no row, so
     /// the transcript never holds a blank orchestrator Agent row.
@@ -2356,7 +2469,7 @@ impl StateManager {
             .any(|m| m.role == MessageRole::Agent)
     }
 
-    /// Add an assistant message tagged with the producing lane, and persist.
+    /// Add an assistant message tagged with the producing lane.
     ///
     /// Orchestrator-lane rows are owned by the hook (responses that carried
     /// tool calls) and the turn loop (the final reply) — never by the event
@@ -2365,7 +2478,7 @@ impl StateManager {
     /// so `process_event_for_ui` calls this with the `SubAgent { role }`
     /// lane for sub-agent `CompletionResponse`s, surfacing that prose on its
     /// own `🧩 role` lane. Persistence keeps the lane on the serialized
-    /// message.
+    /// message; the row reaches disk at the turn boundary.
     pub fn add_assistant_message_sourced(&self, source: MessageSource, content: String) {
         self.push_assistant(source, content, Vec::new());
     }
@@ -2475,7 +2588,8 @@ impl StateManager {
         self.response.write().unwrap().thinking.clear();
     }
 
-    /// Add a tool call message to chat and persist immediately.
+    /// Add a tool call message to chat. The row reaches disk at the turn
+    /// boundary — the transcript in `AppState` is the live copy.
     ///
     /// `source` tags the producing lane: [`MessageSource::Human`] for the
     /// orchestrator, [`MessageSource::SubAgent`] for a sub-agent's turn (so
@@ -2505,12 +2619,10 @@ impl StateManager {
                 .unwrap_or_default();
         }
         self.update_chat(msg);
-        if let Err(e) = self.persist_current() {
-            tracing::error!("Failed to persist tool call: {}", e);
-        }
     }
 
-    /// Add a tool result message to chat and persist immediately.
+    /// Add a tool result message to chat. The row reaches disk at the turn
+    /// boundary — the transcript in `AppState` is the live copy.
     ///
     /// `source` tags the producing lane (see [`Self::add_tool_call`]).
     pub fn add_tool_result(
@@ -2528,29 +2640,33 @@ impl StateManager {
         // guard leaves live orchestrator rows raw; the ref survives either way.
         msg.elide_binary_payload();
         self.update_chat(msg);
-        if let Err(e) = self.persist_current() {
-            tracing::error!("Failed to persist tool result: {}", e);
-        }
     }
 
-    /// Answer the orchestrator lane's in-flight call after its turn was
-    /// dropped (Stop or session teardown). The dropped turn's future killed
-    /// the in-flight tool, but the transcript still holds the unanswered
+    /// Answer the orchestrator lane's in-flight call left behind by a turn
+    /// that was dropped mid-tool. The dropped turn's future killed the
+    /// in-flight tool, but the transcript still holds the unanswered
     /// `ToolCall` — left bare, the wire 400s and the model is lied to.
     ///
     /// No-op unless the orchestrator lane's **tail** is a `ToolCall` (rig
     /// tool concurrency is 1, so only the tail can be unanswered). After
-    /// the answer lands the tail is a `ToolResult`, so a second call — Stop
-    /// followed by teardown — is a no-op. For a `delegate` call, the
-    /// sub-agent's last non-blank assistant message is quoted from the
-    /// transcript (its rows are already persisted; no snapshot file).
-    pub fn close_interrupted_tool_call(&self) {
+    /// the answer lands the tail is a `ToolResult`, so a second call is a
+    /// no-op. For a `delegate` call, the sub-agent's last non-blank assistant
+    /// message is quoted from the live transcript.
+    ///
+    /// Mutation only — returns `true` when a row was repaired. Persistence
+    /// belongs to the caller's boundary: the Stop cancel arm returns
+    /// `Stopped` for `end_turn(Stopped)`; the panic backstop flushes at
+    /// `end_turn(Error)`; controlled teardown flushes after the abort. There
+    /// is no repair on `/load` or at the next turn — a dangling call in a
+    /// loaded transcript is covered by `sanitize_tool_pairs` at the wire
+    /// boundary.
+    pub fn close_interrupted_tool_call(&self) -> bool {
         use crate::ui::app_state::MessageRole;
 
         // One write-lock section: find, build, append and notify under the
         // same guard so the event-processor task can't interleave a late
         // row between the check and the append.
-        let appended = {
+        {
             let mut state = self.state.write().unwrap();
             let Some(i) = state
                 .chat
@@ -2558,13 +2674,13 @@ impl StateManager {
                 .iter()
                 .rposition(|m| m.source.is_orchestrator_lane())
             else {
-                return;
+                return false;
             };
             let Some(call) = state.chat.messages.get(i) else {
-                return;
+                return false;
             };
             if call.role != MessageRole::ToolCall {
-                return;
+                return false;
             }
             // Every row after the lane tail is a sub-agent row by
             // construction; quote the last one that said anything, so the
@@ -2600,9 +2716,6 @@ impl StateManager {
             state.chat.add_message(row);
             self.notify_update(&state);
             true
-        };
-        if appended && let Err(e) = self.persist_current() {
-            tracing::error!("Failed to persist interrupted tool result: {}", e);
         }
     }
 
@@ -4314,7 +4427,7 @@ mod tests {
             sm.compaction_generation(),
         ); // cost accumulates → 0.52
         let conv_a_id = sm.get_current_conversation_id().expect("convo A id");
-        sm.save_conversation();
+        sm.save_conversation().expect("save conversation");
 
         // Switch to a fresh session and pile up unrelated stats — these are
         // what the buggy /load would leave behind in the status bar.
@@ -4426,7 +4539,7 @@ mod tests {
         );
 
         // 4. Persist the conversation (this snapshots stats into metadata).
-        sm.save_conversation();
+        sm.save_conversation().expect("save conversation");
         let conv_id = sm.get_current_conversation_id().expect("convo id");
 
         // 5. Fresh session loading the same conversation from storage.
@@ -4639,7 +4752,7 @@ mod tests {
         let mirror = sm.get_state().conversation.expect("mirror after create");
         assert_eq!(mirror.id, a_id.to_string());
         assert_eq!(mirror.model, "model-a");
-        sm.save_conversation();
+        sm.save_conversation().expect("save conversation");
 
         // Move to B, then load A back → mirror must follow to A's id.
         sm.create_conversation(
@@ -6141,7 +6254,7 @@ mod tests {
                 "precondition: the live meter reads 0 immediately after compaction"
             );
 
-            sm.save_conversation();
+            sm.save_conversation().expect("save conversation");
             let conv_id = sm.get_current_conversation_id().expect("convo id");
 
             // A FRESH StateManager (the reload path): same context-manager
@@ -7383,9 +7496,9 @@ mod tests {
     /// Regression: `/new` → first prompt → first LLM response used to hang
     /// because two paths grabbed `state` and `stats` in opposite orders:
     ///
-    /// - `sync_to_conversation` (called from `add_assistant_message` →
-    ///   `persist_current` on the agent loop) takes `state.read` →
-    ///   `current_conversation.lock` → `stats.lock`.
+    /// - `sync_to_conversation` (the persistence primitive
+    ///   `flush_conversation`, used by `/save`, boundaries and compaction)
+    ///   takes `state.read` → `current_conversation.lock` → `stats.lock`.
     /// - `sync_stats_to_ui` (called from `add_request` on the event-processor
     ///   task when `CompletionResponse` arrives) used to take `stats.lock` →
     ///   `state.write`.
@@ -7407,15 +7520,15 @@ mod tests {
     /// counter stops advancing for the watchdog window, we declare a
     /// deadlock.
     #[test]
-    fn add_request_and_persist_current_do_not_deadlock() {
+    fn add_request_and_flush_conversation_do_not_deadlock() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::thread;
         use std::time::{Duration, Instant};
 
         let sm = Arc::new(StateManager::new());
-        // Seed a current conversation so persist_current actually walks the
-        // state.read → current_conv.lock → stats.lock chain.
+        // Seed a current conversation so the flush primitive actually walks
+        // the state.read → current_conv.lock → stats.lock chain.
         sm.create_conversation(
             "deadlock-probe".to_string(),
             "test-prov".to_string(),
@@ -7448,15 +7561,15 @@ mod tests {
             }
         });
 
-        // Producer B: simulates the agent-loop task calling
-        // `add_assistant_message` (which fans out to persist_current →
-        // sync_to_conversation, the inverted-order path).
+        // Producer B: simulates a persistence caller (`save_conversation` /
+        // a turn boundary) — `flush_conversation` → `sync_to_conversation`,
+        // the inverted-order path.
         let sm_b = sm.clone();
         let stop_b = stop.clone();
         let count_b_t = count_b.clone();
         let t_b = thread::spawn(move || {
             while !stop_b.load(Ordering::Relaxed) {
-                sm_b.add_assistant_message("reply".to_string());
+                sm_b.save_conversation().ok();
                 count_b_t.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -7525,8 +7638,9 @@ mod tests {
     /// Regression for the `todo_list ↔ state` lock-order inversion (the
     /// second occurrence of the class the test above guards for `stats`).
     ///
-    /// - `sync_to_conversation` (agent loop, via `persist_current`) takes
-    ///   `state.read` and, still holding it, reaches for `todo_list`.
+    /// - `sync_to_conversation` (via the persistence primitive
+    ///   `flush_conversation`) takes `state.read` and, still holding it,
+    ///   reaches for `todo_list`.
     /// - `update_todo_status` (todo tool) used to take `todo_list` and, still
     ///   holding it, call `sync_todo_to_ui` → `state.write`.
     ///
@@ -7541,7 +7655,7 @@ mod tests {
     /// polling, touching none of the involved locks, aborting on a frozen
     /// counter.
     #[test]
-    fn update_todo_and_persist_current_do_not_deadlock() {
+    fn update_todo_and_flush_conversation_do_not_deadlock() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::thread;
@@ -7563,13 +7677,13 @@ mod tests {
         let count_a = Arc::new(AtomicU64::new(0));
         let count_b = Arc::new(AtomicU64::new(0));
 
-        // Producer A: agent loop persisting (state.read → … → todo_list).
+        // Producer A: persistence caller (state.read → … → todo_list).
         let sm_a = sm.clone();
         let stop_a = stop.clone();
         let count_a_t = count_a.clone();
         let t_a = thread::spawn(move || {
             while !stop_a.load(Ordering::Relaxed) {
-                sm_a.add_assistant_message("reply".to_string());
+                sm_a.save_conversation().ok();
                 count_a_t.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -7695,7 +7809,7 @@ mod tests {
         );
         sm.add_user_message("hello".to_string());
         sm.add_assistant_message("hi".to_string());
-        sm.save_conversation();
+        sm.save_conversation().expect("save conversation");
 
         let id = sm.get_current_conversation_id().unwrap();
         let before = storage.load(id).unwrap();
@@ -7740,7 +7854,7 @@ mod tests {
                 .unwrap()
                 .set_definitive_title("Auto Title".to_string());
         }
-        sm.save_conversation();
+        sm.save_conversation().expect("save conversation");
 
         let id = sm.get_current_conversation_id().unwrap();
         let before = storage.load(id).unwrap();
@@ -9217,7 +9331,7 @@ mod tests {
     }
 
     /// Lock-order sibling of
-    /// `add_request_and_persist_current_do_not_deadlock`. The new
+    /// `add_request_and_flush_conversation_do_not_deadlock`. The new
     /// pipeline API touches `state` and `current_conversation` from
     /// `set_selection` (writes to both) — if any future caller
     /// holds both guards simultaneously the same A→B vs B→A deadlock
@@ -9227,14 +9341,14 @@ mod tests {
     /// producers run tens of thousands of iterations; without it they
     /// wedge.
     #[test]
-    fn set_selection_and_persist_current_do_not_deadlock() {
+    fn set_selection_and_flush_conversation_do_not_deadlock() {
         use std::sync::Arc as StdArc;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::thread;
         use std::time::{Duration, Instant};
 
         let sm = StdArc::new(StateManager::new());
-        // Seed a conversation so persist_current has a current slot to
+        // Seed a conversation so the flush primitive has a current slot to
         // walk. Mirrors the deadlock-probe fixture.
         sm.create_conversation(
             "select-pipeline-deadlock-probe".into(),
@@ -9273,8 +9387,8 @@ mod tests {
             }
         });
 
-        // Producer B: hammers the agent-loop path (add_assistant_message
-        // → persist_current → sync_to_conversation, which takes
+        // Producer B: hammers the persistence path (`save_conversation` →
+        // `flush_conversation` → `sync_to_conversation`, which takes
         // state.read → current_conversation.lock). If the new
         // `set_selection` holds both guards together, this is
         // the inverse-order path that wedges.
@@ -9283,7 +9397,7 @@ mod tests {
         let count_b_t = count_b.clone();
         let t_b = thread::spawn(move || {
             while !stop_b.load(Ordering::Relaxed) {
-                sm_b.add_assistant_message("reply".into());
+                sm_b.save_conversation().ok();
                 count_b_t.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -9328,7 +9442,7 @@ mod tests {
         );
         assert!(
             count_b.load(Ordering::Relaxed) > 0,
-            "producer B (add_assistant_message → persist_current) made no progress"
+            "producer B (save_conversation) made no progress"
         );
     }
 
@@ -10701,8 +10815,9 @@ mod tests {
     /// b1 — the forensics shape: an orchestrator `delegate` call left in
     /// flight by a Stop, with the sub-agent's persisted work behind it. The
     /// helper must answer the orchestrator-lane tail with an INTERRUPTED
-    /// result that quotes the sub-agent's LAST message only, persist it,
-    /// keep the wire valid, and be idempotent (Stop then teardown).
+    /// result that quotes the sub-agent's LAST message only, leave the wire
+    /// valid, and be idempotent (Stop then teardown). Persistence belongs to
+    /// the caller's boundary, so this test snapshots explicitly.
     #[test]
     fn close_interrupted_tool_call_answers_orphan_delegate_in_orchestrator_lane() {
         use crate::storage::InMemoryStorage;
@@ -10767,7 +10882,10 @@ mod tests {
         );
 
         let before = sm.get_state().chat.messages.len();
-        sm.close_interrupted_tool_call();
+        assert!(
+            sm.close_interrupted_tool_call(),
+            "the repair must report that it appended a row"
+        );
 
         // Exactly one new row, at the end.
         let msgs = sm.get_state().chat.messages;
@@ -10796,7 +10914,9 @@ mod tests {
             "only the last sub-agent message is quoted; got: {text}"
         );
 
-        // Persisted — the notice survives reload.
+        // Persisted — the notice survives reload. The repair itself is
+        // mutation-only; the controller's boundary (or /save) snapshots it.
+        sm.save_conversation().expect("boundary save");
         let id = sm
             .get_current_conversation_id()
             .expect("boot conversation exists");
@@ -10841,7 +10961,10 @@ mod tests {
 
         // Idempotent: a second call (Stop then teardown) is a no-op.
         let count = sm.get_state().chat.messages.len();
-        sm.close_interrupted_tool_call();
+        assert!(
+            !sm.close_interrupted_tool_call(),
+            "a second repair call must report no change"
+        );
         assert_eq!(
             sm.get_state().chat.messages.len(),
             count,

@@ -1902,7 +1902,7 @@ mod tests {
         let sm = registered.session.state_manager.clone();
         let convo = registered.live_convo().expect("live convo");
         // Persist the minted conversation so it shows up in the reply's list.
-        sm.save_conversation();
+        sm.save_conversation().expect("save conversation");
         sm.set_running(true);
 
         let kept = dispatch_inbound(
@@ -1952,7 +1952,7 @@ mod tests {
         let sm = registered.session.state_manager.clone();
         let convo = registered.live_convo().expect("live convo");
         // Persist the minted conversation so it shows up in the reply's list.
-        sm.save_conversation();
+        sm.save_conversation().expect("save conversation");
 
         let kept = dispatch_inbound(
             &format!("{{\"type\":\"kill_session\",\"convo\":\"{convo}\"}}"),
@@ -3079,7 +3079,7 @@ mod tests {
         );
 
         // (c) persistence still holds the raw path (the real on-disk file).
-        sm.save_conversation();
+        sm.save_conversation().expect("save conversation");
         let conv_id = sm
             .get_current_conversation_id()
             .expect("current conversation");
