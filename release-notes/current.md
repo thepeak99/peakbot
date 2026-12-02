@@ -14,6 +14,7 @@ This file is the working draft for the next release. When a version is tagged, t
 
 ### Developer Experience
 
+- **Knowledge base.** The repo now carries a source-verified `kb/` — a self-contained agent knowledge base covering architecture, runtime, configuration, providers, tools, delegation, state, frontends, cloud/relay, remote profiles, security, desktop, mobile, build, testing, release, operations and contributor workflow. Start at `kb/agents.md`; `kb/project/open-issues.md` lists current unknowns. Documentation only — no product behaviour changed.
 - Contributor guidance: `agents.md` now documents using `doc_search` to navigate the codebase by concept before falling back to broad manual searching, following hits with a targeted `file_read` because the source is authoritative, re-running `doc_index` on changed files or directories after editing indexed source, and skipping dependencies, generated files and build artifacts. The semantic index (`.peakbot/vectors.db`) stays local and git-ignored — it is never committed.
 
 ### Fixes
