@@ -58,3 +58,7 @@ desktop/WINDOWS-PLAN.md
 # docs: only the shipped vector-db page is tracked; the broader `*.md`
 # rule keeps every other doc local.
 !docs/vector-db.md
+
+# The agent knowledge base is tracked documentation (the global *.md rule would
+# otherwise ignore it). Narrow: Markdown under kb/ only.
+!/kb/**/*.md
