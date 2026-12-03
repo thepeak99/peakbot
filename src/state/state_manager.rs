@@ -3452,10 +3452,12 @@ impl StateManager {
     }
 
     /// Whether a hook will see `stop_pending` at its next boundary. Ollama is
-    /// hookless (`DynAgent::Ollama` carries `()`), and a Pausing/Paused
-    /// sub-agent parks before the orchestrator hook runs again.
+    /// hookless (`DynAgent::Ollama` carries `()`), a Pausing/Paused sub-agent
+    /// parks before the orchestrator hook runs again, and a slash command has
+    /// no hook boundary at all — so the first press must abort for all three.
     fn graceful_possible(state: &AppState) -> bool {
         state.stats.provider_name != "ollama"
+            && !state.command_running
             && state
                 .sub_agent
                 .as_ref()
@@ -11981,6 +11983,37 @@ mod two_stage_stop_tests {
         // name keeps the two-stage behaviour.
         let sm = running_sm();
         sm.set_provider_name("openrouter".into());
+        assert_eq!(sm.request_stop(), StopStep::Graceful);
+    }
+
+    #[test]
+    fn request_stop_while_command_running_is_immediate() {
+        // A slash command (/compact) has no hook boundary to stop gracefully
+        // at, so a graceful flag would never be honoured. The FIRST press
+        // must abort — otherwise it looks ignored until a second press.
+        let sm = running_sm();
+        sm.set_command_running(true);
+        let token = sm.turn_cancel_token();
+
+        assert_eq!(
+            sm.request_stop(),
+            StopStep::Immediate(StopTally::default()),
+            "a command claims no graceful boundary: the first press must abort"
+        );
+        assert!(token.is_cancelled(), "the first press cancels the command");
+        assert!(
+            !sm.stop_pending(),
+            "no graceful flag is armed for a command"
+        );
+    }
+
+    #[test]
+    fn request_stop_after_command_finishes_is_graceful_again() {
+        // Control: the command gate is scoped to `command_running`, not a
+        // permanent downgrade of the two-stage stop.
+        let sm = running_sm();
+        sm.set_command_running(true);
+        sm.set_command_running(false);
         assert_eq!(sm.request_stop(), StopStep::Graceful);
     }
 

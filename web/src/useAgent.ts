@@ -250,6 +250,12 @@ export function useAgent(): AgentConnection {
   // A session verb held for the fresh conversation's first attach. Sent once
   // on the `attached` that succeeds; survives a reconnect before then.
   const pendingFrameRef = useRef<{ type: string; [key: string]: unknown } | null>(null);
+  // A control frame (stop/pause/resume) sent while the socket is not OPEN is
+  // held here; flushed exactly once after the next successful `attached`. The
+  // verb slot (`pendingFrameRef`) and the control slot have different lifetimes:
+  // a verb can never ride into a conversation the user did not ask for, but a
+  // control (stop/pause/resume) must reach the conversation it was intended for.
+  const pendingControlRef = useRef<{ type: string; [key: string]: unknown } | null>(null);
   const [convo, setConvo] = useState<string | null>(convoRef.current);
   // Pending reconnect timer; shared so `switchConvo` can cancel it.
   const reconnectTimerRef = useRef<number | undefined>(undefined);
@@ -319,6 +325,19 @@ export function useAgent(): AgentConnection {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
+      // A control sent immediately while OPEN supersedes any older held control
+      // (e.g. stop clicked during reconnect, pause clicked after socket
+      // reopened). Clearing here prevents the older held frame from flushing
+      // later and overriding the newer immediate one.
+      if (msg.type === "stop" || msg.type === "pause" || msg.type === "resume") {
+        pendingControlRef.current = null;
+      }
+    } else {
+      // Socket not open: only control frames are held; all other frames
+      // (prompts, slash commands, etc.) are dropped.
+      if (msg.type === "stop" || msg.type === "pause" || msg.type === "resume") {
+        pendingControlRef.current = msg;
+      }
     }
   }, []);
 
@@ -439,6 +458,14 @@ export function useAgent(): AgentConnection {
               if (held !== null) {
                 pendingFrameRef.current = null;
                 ws.send(JSON.stringify(held));
+              }
+              // Flush a held control frame (stop/pause/resume) sent while the
+              // socket was not OPEN. Only one control is held (the newest);
+              // it is flushed exactly once after the attach that succeeds.
+              const heldControl = pendingControlRef.current;
+              if (heldControl !== null) {
+                pendingControlRef.current = null;
+                ws.send(JSON.stringify(heldControl));
               }
             }
             break;
@@ -747,6 +774,9 @@ export function useAgent(): AgentConnection {
       // Every switch overwrites the held frame, so a verb can never ride
       // into a conversation the user did not ask for.
       pendingFrameRef.current = firstFrame ?? null;
+      // A held control is dropped: a stop/pause/resume sent for the previous
+      // conversation must not reach the new one.
+      pendingControlRef.current = null;
       restartRef.current();
     },
     [rebind],

@@ -12,20 +12,21 @@
 //      visible text label; each carries its name via `aria-label` (and,
 //      historically, `title`) so `getByRole('button', {name})`-style
 //      lookups work. NO Send/Queue button is rendered.
-//   3. RUNNING and hasContent: ONLY a labelled "Queue" button is shown.
-//      Pause/Resume and Stop are NOT rendered.
-//   4. Transitions: typing while running swaps Stop/Pause out for Queue;
-//      clearing back to empty/whitespace swaps Queue back out for
-//      Stop/Pause. Queue still sends (onSend), Stop still sends
-//      {type:"stop"}, Pause/Resume still send the explicit frames.
+//   3. RUNNING and hasContent: the labelled "Queue" button is shown AND the
+//      icon-only Stop (plus Pause/Resume when the sub-agent is pausable)
+//      stays mounted. Typing/clearing changes only Queue; it never removes
+//      Stop. This is the fix/stop-reliability contract: stopping is always
+//      one click away while the agent works, whether or not the user has
+//      started composing the next message.
+//   4. Transitions: typing while running ADDS Queue (Stop/Pause stay);
+//      clearing back to empty/whitespace REMOVES Queue (Stop/Pause stay).
+//      Queue still sends (onSend), Stop still sends {type:"stop"},
+//      Pause/Resume still send the explicit frames.
 //   5. The 📎 attach button is present in every state.
 //
-// This supersedes the OLD "both rendered while running" contract (the
-// previous T1–T3), which pinned Queue *and* Stop coexisting whenever
-// `isRunning`, regardless of content. That behaviour is now split across
-// the "running + no content" / "running + has content" describe blocks
-// below; nothing here asserts both a labelled dispatch button AND an
-// icon-only Stop/Pause are present at once.
+// This supersedes the older "Queue replaces Stop once there is content"
+// contract: that hid Stop exactly when the agent was working and the user
+// was drafting a follow-up, which made the stop interaction look missing.
 //
 // Harness modeled on `TopBar.test.tsx` / `Transcript.test.tsx`: plain
 // `createRoot` + `act` (jsdom is auto-enabled for `src/components/**` by
@@ -470,10 +471,10 @@ describe("Composer — action buttons: running, no content (spec 2)", () => {
   });
 });
 
-// ─── 3. RUNNING and hasContent: ONLY a labelled Queue button ──────────────
+// ─── 3. RUNNING and hasContent: Queue AND Stop ────────────────────────────
 
 describe("Composer — action buttons: running, has content (spec 3)", () => {
-  it("running + non-whitespace text: ONLY a labelled 'Queue' button is shown; Stop/Pause/Resume are absent", async () => {
+  it("running + non-whitespace text: renders Queue AND Stop; Pause stays when the sub-agent is pausable", async () => {
     const el = await mount(
       makeProps({ isRunning: true, subAgent: subAgent("running") }),
     );
@@ -484,12 +485,29 @@ describe("Composer — action buttons: running, has content (spec 3)", () => {
       buttonWithText(el, "Queue"),
       "expected a labelled 'Queue' button while running with content",
     ).not.toBeNull();
-    expect(controlByName(el, "Stop"), "expected Stop to be absent").toBeNull();
-    expect(controlByName(el, "Pause"), "expected Pause to be absent").toBeNull();
-    expect(controlByName(el, "Resume"), "expected Resume to be absent").toBeNull();
+    expect(
+      controlByName(el, "Stop"),
+      "expected Stop to stay mounted while running with content",
+    ).not.toBeNull();
+    expect(
+      controlByName(el, "Pause"),
+      "expected Pause to stay mounted while running with content",
+    ).not.toBeNull();
+    expect(controlByName(el, "Resume")).toBeNull();
   });
 
-  it("running + done attachment, no text: hasContent via attachment alone hides Stop and shows Queue", async () => {
+  it("running + content, no pausable subAgent: Stop and Queue are both present, no Pause/Resume", async () => {
+    const el = await mount(makeProps({ isRunning: true, subAgent: null }));
+    const textarea = el.querySelector("textarea")!;
+    await typeInto(textarea, "queue me up");
+
+    expect(buttonWithText(el, "Queue")).not.toBeNull();
+    expect(controlByName(el, "Stop")).not.toBeNull();
+    expect(controlByName(el, "Pause")).toBeNull();
+    expect(controlByName(el, "Resume")).toBeNull();
+  });
+
+  it("running + done attachment, no text: Stop is retained alongside Queue", async () => {
     // Upload state is owned by App and passed in as the `attachments` prop
     // (T12); a standalone Composer mounts with the inert no-op default, so
     // the old file-input → FileReader path no longer produces chips here.
@@ -511,8 +529,8 @@ describe("Composer — action buttons: running, has content (spec 3)", () => {
     ).not.toBeNull();
     expect(
       controlByName(el, "Stop"),
-      "expected Stop to disappear once an attachment makes hasContent true",
-    ).toBeNull();
+      "expected Stop to stay reachable when an attachment makes hasContent true",
+    ).not.toBeNull();
   });
 
   it("clicking 'Queue' calls onSend once with the text, does not call onStop, and clears the textarea", async () => {
@@ -574,7 +592,7 @@ describe("Composer — action buttons: running, has content (spec 3)", () => {
 // ─── 4. Transitions while running ──────────────────────────────────────────
 
 describe("Composer — hasContent transitions while running (spec 4)", () => {
-  it("typing text swaps Stop out for Queue; clearing back to empty swaps Queue back out for Stop", async () => {
+  it("typing adds Queue but never removes Stop; clearing removes Queue but keeps Stop", async () => {
     const el = await mount(makeProps({ isRunning: true, subAgent: null }));
     const textarea = el.querySelector("textarea")!;
 
@@ -582,7 +600,7 @@ describe("Composer — hasContent transitions while running (spec 4)", () => {
     expect(controlByName(el, "Stop"), "expected Stop before typing").not.toBeNull();
     expect(buttonWithText(el, "Queue"), "expected no Queue before typing").toBeNull();
 
-    // Typing content → Queue appears, Stop disappears.
+    // Typing content → Queue appears, Stop STAYS.
     await typeInto(textarea, "hello");
     expect(
       buttonWithText(el, "Queue"),
@@ -590,27 +608,27 @@ describe("Composer — hasContent transitions while running (spec 4)", () => {
     ).not.toBeNull();
     expect(
       controlByName(el, "Stop"),
-      "expected Stop to disappear once text is non-empty",
-    ).toBeNull();
+      "expected Stop to stay reachable once text is non-empty",
+    ).not.toBeNull();
 
-    // Clearing back to empty → Stop reappears, Queue disappears.
+    // Clearing back to empty → Queue disappears, Stop stays.
     await typeInto(textarea, "");
     expect(
       controlByName(el, "Stop"),
-      "expected Stop to reappear once the textarea is cleared",
+      "expected Stop to remain once the textarea is cleared",
     ).not.toBeNull();
     expect(
       buttonWithText(el, "Queue"),
       "expected Queue to disappear once the textarea is cleared",
     ).toBeNull();
 
-    // Typing whitespace only → same as empty: Stop stays, no Queue.
+    // Whitespace only → same as empty: Stop stays, no Queue.
     await typeInto(textarea, "   ");
     expect(controlByName(el, "Stop")).not.toBeNull();
     expect(buttonWithText(el, "Queue")).toBeNull();
   });
 
-  it("with a pausable subAgent: typing swaps BOTH Pause and Stop out for Queue; clearing restores both", async () => {
+  it("with a pausable subAgent: typing ADDS Queue while Pause and Stop stay; clearing removes Queue only", async () => {
     const el = await mount(
       makeProps({ isRunning: true, subAgent: subAgent("running") }),
     );
@@ -621,8 +639,8 @@ describe("Composer — hasContent transitions while running (spec 4)", () => {
     expect(buttonWithText(el, "Queue")).toBeNull();
 
     await typeInto(textarea, "in progress note");
-    expect(controlByName(el, "Pause")).toBeNull();
-    expect(controlByName(el, "Stop")).toBeNull();
+    expect(controlByName(el, "Pause")).not.toBeNull();
+    expect(controlByName(el, "Stop")).not.toBeNull();
     expect(buttonWithText(el, "Queue")).not.toBeNull();
 
     await typeInto(textarea, "");
@@ -656,6 +674,43 @@ describe("Composer — Attach button always present (spec 5)", () => {
     await typeInto(textarea, "hi");
     expect(attachButton(el)).not.toBeNull();
     expect(buttonWithText(el, "Queue")).not.toBeNull();
+  });
+});
+
+// ─── Phone parity: Stop stays reachable with content ──────────────────────
+//
+// The phone layout is driven by the `(pointer: coarse)` media query. The
+// Stop+Queue contract must hold there too: a phone user drafting a follow-up
+// still needs one-tap Stop, not a Queue button that hides it.
+
+describe("Composer — phone parity: Stop stays with content", () => {
+  it("touch + running + content: Queue AND Stop are both rendered", async () => {
+    touchMatches = true;
+    const el = await mount(makeProps({ isRunning: true, subAgent: null }));
+    const textarea = el.querySelector("textarea")!;
+    await typeInto(textarea, "phone draft");
+
+    expect(buttonWithText(el, "Queue")).not.toBeNull();
+    expect(controlByName(el, "Stop")).not.toBeNull();
+  });
+
+  it("touch + running + content + pausable subAgent: Pause AND Stop AND Queue", async () => {
+    touchMatches = true;
+    const el = await mount(
+      makeProps({ isRunning: true, subAgent: subAgent("running") }),
+    );
+    const textarea = el.querySelector("textarea")!;
+    await typeInto(textarea, "phone draft");
+
+    expect(controlByName(el, "Pause")).not.toBeNull();
+    expect(controlByName(el, "Stop")).not.toBeNull();
+    expect(buttonWithText(el, "Queue")).not.toBeNull();
+  });
+
+  it("touch + idle: unchanged — no Stop control appears", async () => {
+    touchMatches = true;
+    const el = await mount(makeProps({ isRunning: false }));
+    expect(controlByName(el, "Stop")).toBeNull();
   });
 });
 
@@ -1948,7 +2003,7 @@ describe("Composer — phone (phone: true)", () => {
     ).toBe("Message the orchestrator…");
   });
 
-  it("running and empty: Pause/Stop by aria-label, no Send; running with text: a 'Queue' button (B26–B28)", async () => {
+  it("running and empty: Pause/Stop by aria-label, no Send; running with text keeps Pause+Stop and adds Queue (B26–B28)", async () => {
     const props = makeProps({ isRunning: true, subAgent: subAgent("running") });
     let el = await phoneMount(props);
     expect(controlByName(el, "Pause"), "Pause is present while working").not.toBeNull();
@@ -1962,7 +2017,29 @@ describe("Composer — phone (phone: true)", () => {
       buttonWithText(el, "Queue"),
       "running with text shows the 'Queue' button",
     ).not.toBeNull();
-    expect(controlByName(el, "Stop")).toBeNull();
+    expect(controlByName(el, "Pause"), "Pause stays with content").not.toBeNull();
+    expect(controlByName(el, "Stop"), "Stop stays with content").not.toBeNull();
+  });
+
+  it("running with text and no pausable sub-agent: Stop AND Queue, no Pause (B26–B28)", async () => {
+    const el = await phoneMount(makeProps({ isRunning: true, subAgent: null }));
+    await typeInto(el.querySelector("textarea")!, "queue me");
+    expect(buttonWithText(el, "Queue")).not.toBeNull();
+    expect(controlByName(el, "Stop"), "Stop stays with content").not.toBeNull();
+    expect(controlByName(el, "Pause")).toBeNull();
+  });
+
+  it("clicking 'Queue' on the phone face sends without Stop and leaves Stop mounted (B26–B28)", async () => {
+    const props = makeProps({ isRunning: true });
+    const el = await phoneMount(props);
+    await typeInto(el.querySelector("textarea")!, "queue me up");
+
+    await click(buttonWithText(el, "Queue")!);
+
+    expect(props.onSend).toHaveBeenCalledTimes(1);
+    expect(props.onSend).toHaveBeenCalledWith("queue me up", []);
+    expect(props.onStop).not.toHaveBeenCalled();
+    expect(controlByName(el, "Stop"), "Stop is still reachable after Queue").not.toBeNull();
   });
 
   it("the root carries the bottom safe-area inset (B29)", async () => {

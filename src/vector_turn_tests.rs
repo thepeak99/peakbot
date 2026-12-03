@@ -472,11 +472,14 @@ async fn background_turn_start_reconciles_repo_store() {
     let config = Arc::new(test_config());
 
     let (completion_tx, _rx) = broadcast::channel(16);
+    // No stop in flight for this control test.
+    let pending_stop: std::sync::Arc<std::sync::Mutex<Option<String>>> = std::sync::Arc::default();
     AgentRunner::run_bg_synthetic_turn_if_any(
         &Some(sm.clone()),
         &Arc::new(DynAgent::Mock(agent)),
         &config,
         &completion_tx,
+        &pending_stop,
     )
     .await;
 
