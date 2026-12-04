@@ -1878,6 +1878,7 @@ impl AgentRunner {
                             &agent,
                             &config,
                             &completion_tx,
+                            &pending_stop,
                         )
                         .await;
                     }
@@ -1891,6 +1892,7 @@ impl AgentRunner {
                             &agent,
                             &config,
                             &completion_tx,
+                            &pending_stop,
                         )
                         .await;
                     }
@@ -3151,7 +3153,20 @@ impl AgentRunner {
                             &mut history_override,
                         );
                     }
-                    tokio::time::sleep(delay).await;
+                    // Race the backoff sleep against the turn's cancel
+                    // token: an Immediate stop during the retry sleep
+                    // must unwind the turn instead of waiting out the
+                    // sleep (which sits outside the main prompt select).
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            if let Some(sm) = state_manager {
+                                sm.close_interrupted_tool_call();
+                            }
+                            return crate::notify::TurnOutcome::Stopped;
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                     retry_count += 1;
                 }
             }
@@ -3219,7 +3234,15 @@ impl AgentRunner {
         agent: &Arc<DynAgent>,
         config: &Config,
         completion_tx: &tokio::sync::broadcast::Sender<CompletionResult>,
+        pending_stop: &PendingStop,
     ) {
+        // Gate: if a stop is in flight, do not start a synthetic bg turn.
+        // A post-stop bg turn would call begin_turn → set_running(true),
+        // clearing stop_pending and re-minting the turn token, so the
+        // queued StopMarker's escalation would look ignored.
+        if pending_stop.lock().unwrap().is_some() {
+            return;
+        }
         let Some(sm) = state_manager.as_ref() else {
             return;
         };
@@ -3361,7 +3384,18 @@ impl AgentRunner {
                     // spinner reads "Compacting context..." instead of falling
                     // back to the default "thinking" label.
                     sm.set_status(Some("Compacting context...".to_string()));
-                    let outcome = sm.force_compact().await;
+                    // Race the turn's cancel token: Stop during /compact is
+                    // Immediate (command_running gate); we must abort the
+                    // summarizer future instead of waiting for it to answer.
+                    let cancel = sm.turn_cancel_token();
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            sm.set_status(None);
+                            return;
+                        }
+                        result = sm.force_compact() => result,
+                    };
                     sm.set_status(None);
                     match outcome {
                         Some(result) => {
@@ -9263,6 +9297,7 @@ headers:
     #[cfg(feature = "mock")]
     mod two_stage_stop {
         use super::*;
+        use crate::state::{StopStep, StopTally};
         use crate::ui::app_state::MessageRole;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::sync::Notify;
@@ -10016,6 +10051,328 @@ headers:
                 );
             }
             rig.shutdown().await;
+        }
+
+        // ── Stop reliability (fix/stop-reliability): locked contracts A/B/C ──
+        //
+        // A) A graceful Stop must not let the post-turn `[bg output]` seam
+        //    start a fresh turn before the queued StopMarker is consumed.
+        // B) A command (/compact) has no graceful boundary: the FIRST press
+        //    must abort, and the command must unwind promptly.
+        // C) The retry backoff sleep must be cancellation-aware.
+        //
+        // Behaviour-level: these drive the production `run_loop` / command /
+        // message seams, so they stay valid when `run_bg_synthetic_turn_if_any`
+        // grows its planned `pending_stop` parameter.
+
+        /// Wait (≤ `secs`) for `cond`, polling every 10 ms.
+        async fn wait_until(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline {
+                if cond() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            cond()
+        }
+
+        /// A) The user-visible symptom: a graceful stop with buffered bg
+        /// output must not start a post-stop `[bg output]` turn (which calls
+        /// `begin_turn` → `set_running(true)`, clearing `stop_pending` and
+        /// re-minting the turn token, so the second press looks ignored).
+        #[cfg(feature = "host")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn graceful_stop_with_buffered_bg_output_does_not_start_a_post_stop_turn() {
+            let rig = spawn_rig(vec![
+                gate_call(),
+                crate::mock::MockResponse::text("BG_TURN_REPLY"),
+            ]);
+            rig.send("go");
+            rig.wait_tool_started().await;
+
+            // Output lands while the turn is in flight. `sleep 60` keeps the
+            // process RUNNING so the post-turn drain is cooldown-gated (an
+            // exit would be exempt and always drainable).
+            rig.sm
+                .start_bg(crate::bg_processes::StartParams {
+                    command: "echo bg-line-while-stopped; sleep 60".into(),
+                    capture_cap: 10,
+                    cwd: None,
+                    label: None,
+                    cooldown: std::time::Duration::ZERO,
+                    env: None,
+                    shell: crate::tools::ShellKind::Bash { path: "sh".into() },
+                })
+                .expect("the bg child starts");
+            assert!(
+                wait_until(5, || rig.sm.list_bg().iter().any(|r| r.buffer_len > 0)).await,
+                "fixture: the bg process must buffer output during the turn"
+            );
+            // The reader debounces its wake by 500 ms. Let it reach the queue
+            // BEFORE the press so the order is [bg wake, StopMarker] and both
+            // seam calls observe the armed stop cell (not a fresh turn).
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+
+            rig.press(); // first press = graceful
+            rig.wait_stop_pending().await;
+            rig.release.notify_one();
+            rig.wait_stop_message().await;
+
+            assert_eq!(
+                rig.model.request_count(),
+                1,
+                "a graceful stop with buffered bg output must not start a post-stop \
+                 [bg output] turn"
+            );
+            assert!(
+                !rig.sm.get_state().chat.messages.iter().any(|m| {
+                    m.role == MessageRole::Agent && m.content.contains("BG_TURN_REPLY")
+                }),
+                "the agent must not answer background output after the user stopped it; \
+                 transcript={:?}",
+                rig.sm.get_state().chat.messages
+            );
+            assert_eq!(
+                rig.stop_messages(),
+                vec![GRACEFUL_MSG.to_string()],
+                "exactly one stop message — the queued StopMarker still posts it"
+            );
+            assert!(
+                rig.sm.list_bg().iter().any(|r| r.buffer_len > 0),
+                "the in-flight stop seam must not consume the buffered output"
+            );
+
+            rig.sm.clear_bg();
+            rig.shutdown().await;
+        }
+
+        /// A) control: with no stop armed, the same buffered output DOES open
+        /// a `[bg output]` turn. Proves the test above fails on the stop gate,
+        /// not on a fixture that never drains.
+        #[cfg(feature = "host")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn buffered_bg_output_starts_a_turn_when_no_stop_is_armed() {
+            let mut rig = spawn_rig(vec![
+                crate::mock::MockResponse::text("first"),
+                crate::mock::MockResponse::text("BG_CONTROL_REPLY"),
+            ]);
+            rig.send("hi");
+            rig.next_turn_end().await; // the user turn's event
+
+            rig.sm
+                .start_bg(crate::bg_processes::StartParams {
+                    command: "echo bg-control-line; sleep 60".into(),
+                    capture_cap: 10,
+                    cwd: None,
+                    label: None,
+                    cooldown: std::time::Duration::ZERO,
+                    env: None,
+                    shell: crate::tools::ShellKind::Bash { path: "sh".into() },
+                })
+                .expect("the bg child starts");
+
+            assert!(
+                wait_until(5, || rig.model.request_count() >= 2).await,
+                "control: with no stop armed, buffered output must open a bg turn"
+            );
+            assert!(
+                rig.sm
+                    .get_state()
+                    .chat
+                    .messages
+                    .iter()
+                    .any(|m| m.role == MessageRole::Agent && m.content.contains("BG_CONTROL_REPLY")),
+                "the control's bg turn must reach the transcript"
+            );
+
+            rig.sm.clear_bg();
+            rig.shutdown().await;
+        }
+
+        /// B) The first Stop press during `/compact` must be Immediate (a
+        /// command has no hook boundary to stop gracefully at), and the
+        /// command must unwind without waiting for the summarizer.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn first_stop_during_compact_is_immediate_and_unwinds_the_command() {
+            use crate::config::ContextConfig;
+
+            let sm = StateManager::new_arc();
+            sm.ensure_boot_conversation(std::path::Path::new("."), "mock-model");
+
+            // A summarizer that never answers: only dropping its future
+            // resolves it.
+            let (compaction_model, compaction_mock) =
+                crate::providers::create_mock_compaction_model();
+            compaction_mock.arm_hang(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let cm = crate::context_manager::ContextManager::new(
+                ContextConfig {
+                    threshold: 0.5,
+                    keep_recent: 3,
+                    enabled: true,
+                    compaction_model: None,
+                },
+                1_000,
+                Some(Arc::new(compaction_model)),
+            );
+            sm.init_context_manager(cm);
+            for i in 0..10 {
+                sm.add_user_message(format!("user msg {i}"));
+                sm.add_assistant_message(format!("assistant reply {i}"));
+            }
+
+            // Exactly what the command arm does before awaiting compaction.
+            AgentRunner::mark_command_running(&Some(sm.clone()), true);
+            let config = test_config();
+            let sm_for_task = sm.clone();
+            let command = tokio::spawn(async move {
+                AgentRunner::process_command_internal("/compact", &Some(sm_for_task), &config)
+                    .await;
+            });
+
+            assert!(
+                wait_until(5, || {
+                    sm.get_state()
+                        .status_message
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Compacting context"))
+                })
+                .await,
+                "precondition: /compact is in flight (status set before force_compact)"
+            );
+
+            assert_eq!(
+                sm.request_stop(),
+                StopStep::Immediate(StopTally::default()),
+                "a command has no graceful boundary: the FIRST Stop press during \
+                 /compact must abort immediately, not arm a graceful stop"
+            );
+
+            tokio::time::timeout(std::time::Duration::from_secs(1), command)
+                .await
+                .expect(
+                    "an immediate Stop must abort the in-flight /compact instead of \
+                     waiting for the summarizer to answer",
+                )
+                .expect("/compact task must not panic");
+        }
+
+        /// C) An immediate Stop must not wait out the retry backoff sleep
+        /// (which sits outside the turn's cancel select).
+        #[tokio::test(flavor = "multi_thread")]
+        async fn immediate_stop_does_not_wait_out_the_retry_backoff() {
+            let sm = StateManager::new_arc();
+            sm.ensure_boot_conversation(std::path::Path::new("."), "mock-model");
+
+            let (agent, _info, _events, _hook, model) =
+                crate::providers::create_mock_agent("test prompt", 4, sm.clone())
+                    .expect("mock agent builds");
+            // First attempt: transient failure (429 ⇒ retried). The retry
+            // never runs — the turn is stopped during the backoff.
+            model.add_response(crate::mock::MockResponse::error(
+                "HTTP 429 Too Many Requests",
+            ));
+            model.add_response(crate::mock::MockResponse::text("SECOND_ATTEMPT"));
+            let agent = Arc::new(agent);
+
+            let mut config = test_config();
+            config.general.retry.initial_delay_ms = 5_000;
+            config.general.retry.max_delay_ms = 5_000;
+            config.general.retry.backoff_factor = 1.0;
+            config.general.retry.max_retries = 3;
+
+            sm.begin_turn(crate::notify::TurnSource::User);
+            let sm_for_task = sm.clone();
+            let turn = tokio::spawn(async move {
+                let msg = rig_core::completion::message::Message::from("hi");
+                AgentRunner::process_message_internal(msg, &Some(sm_for_task), &agent, &config)
+                    .await
+            });
+
+            assert!(
+                wait_until(5, || {
+                    sm.get_state()
+                        .status_message
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Retrying (attempt 1/3)"))
+                })
+                .await,
+                "precondition: the turn is parked in the retry backoff (status set \
+                 just before the sleep)"
+            );
+
+            assert_eq!(
+                sm.request_stop(),
+                StopStep::Graceful,
+                "fixture: a normal turn's first Stop press is graceful"
+            );
+            assert_eq!(
+                sm.request_stop(),
+                StopStep::Immediate(StopTally::default()),
+                "fixture: the second Stop press escalates"
+            );
+
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), turn)
+                .await
+                .expect(
+                    "an immediate Stop must unwind the turn during the retry backoff \
+                     (the 5 s sleep is outside the cancel select)",
+                )
+                .expect("the turn task must not panic");
+            assert_eq!(
+                outcome,
+                crate::notify::TurnOutcome::Stopped,
+                "a cancelled turn ends as Stopped"
+            );
+        }
+
+        /// C) control: the cancel is not lost, only delayed until the sleep
+        /// ends — with a 200 ms backoff the turn ends Stopped on its own.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn cancelled_turn_ends_stopped_once_a_short_backoff_elapses() {
+            let sm = StateManager::new_arc();
+            sm.ensure_boot_conversation(std::path::Path::new("."), "mock-model");
+
+            let (agent, _info, _events, _hook, model) =
+                crate::providers::create_mock_agent("test prompt", 4, sm.clone())
+                    .expect("mock agent builds");
+            model.add_response(crate::mock::MockResponse::error(
+                "HTTP 429 Too Many Requests",
+            ));
+            let agent = Arc::new(agent);
+
+            let mut config = test_config();
+            config.general.retry.initial_delay_ms = 200;
+            config.general.retry.max_delay_ms = 200;
+            config.general.retry.backoff_factor = 1.0;
+            config.general.retry.max_retries = 3;
+
+            sm.begin_turn(crate::notify::TurnSource::User);
+            let sm_for_task = sm.clone();
+            let turn = tokio::spawn(async move {
+                let msg = rig_core::completion::message::Message::from("hi");
+                AgentRunner::process_message_internal(msg, &Some(sm_for_task), &agent, &config)
+                    .await
+            });
+
+            assert!(
+                wait_until(5, || {
+                    sm.get_state()
+                        .status_message
+                        .as_deref()
+                        .is_some_and(|s| s.contains("Retrying (attempt 1/3)"))
+                })
+                .await,
+                "precondition: the turn is parked in the retry backoff"
+            );
+            sm.request_stop();
+            sm.request_stop();
+
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), turn)
+                .await
+                .expect("control: after the short backoff the cancelled turn must finish")
+                .expect("the turn task must not panic");
+            assert_eq!(outcome, crate::notify::TurnOutcome::Stopped);
         }
     }
 

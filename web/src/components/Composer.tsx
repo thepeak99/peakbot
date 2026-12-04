@@ -14,10 +14,12 @@
 // mis-press away from sending a half-typed message, so the only path to send
 // is the button. Desktop (fine pointer) keeps Enter-to-send. The check is on
 // the *primary* input device, not the viewport width, so a Surface in laptop
-// mode with a keyboard attached still gets Enter-to-send. While the agent
-// runs with an empty box, the row shows icon-only Pause/Stop (labels would
-// squeeze the textarea on phones); the moment there's content to send, the
-// labelled "Queue" button takes over.
+// mode with a keyboard attached still gets Enter-to-send.
+//
+// While the agent runs, Pause/Resume (when the sub-agent is pausable) and
+// Stop are ALWAYS mounted on both faces — Stop is one click away whether or
+// not the user has started composing the next message. When there is content
+// to send, the labelled "Queue" button is rendered after them (right-most).
 //
 // A slash palette (fed by `GET /commands`, the single source of truth) opens
 // while the input is a bare `/name` prefix. It's a flat filtered list — pick
@@ -389,9 +391,9 @@ export function Composer({
           : "Message"
         : "Type a message…";
 
-  // Content half of `canSend`, split out because it also picks which running
-  // controls are mounted: empty box → icon-only Pause/Stop, content → the
-  // labelled Queue button alone.
+  // Content half of `canSend`, split out because it also picks whether the
+  // running row mounts the labelled "Queue" button (Stop/Pause stay either
+  // way).
   const hasContent = !!text.trim() || attachments.ids.length > 0;
   // Chips still uploading (or errored) must not be silently left behind.
   const canSend = connected && hasContent && attachments.ready;
@@ -637,68 +639,72 @@ export function Composer({
                 style={{ minHeight: MIN_H_P, maxHeight: MAX_H_P }}
                 className="flex-1 resize-none overflow-y-auto bg-transparent px-2 py-1.5 text-sm text-zinc-100 placeholder-zinc-600 outline-none disabled:cursor-not-allowed phone:px-1.5 phone:py-[11px] phone:text-base phone:leading-[22px] phone:placeholder-zinc-500"
               />
-              {isRunning && !hasContent ? (
-                // Empty box mid-turn: icon-only controls — labels would leave
-                // ~56px for the textarea on a 360px phone. Queue (below)
-                // replaces them the moment there's content to send.
-                <>
-                  {/* Pause/Resume: only while a pausable sub-agent is
-                      running. Explicit frames (pause / resume), never a
-                      toggle — the glyph tracks the wire pause state. Amber
-                      keeps it distinct from Stop's red (abort everything). */}
-                  {subAgent?.pausable && (
-                    <button
-                      {...keepTextareaFocus}
-                      onClick={subAgent.pause === "running" ? onPause : onResume}
-                      title={
-                        subAgent.pause === "running"
-                          ? "Pause sub-agent after its current step"
-                          : "Resume sub-agent"
-                      }
-                      aria-label={subAgent.pause === "running" ? "Pause" : "Resume"}
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-950/70 text-amber-300 hover:bg-amber-900/70 phone:m-px phone:mr-0.5 phone:h-[42px] phone:w-[42px] phone:rounded-full phone:bg-amber-500/14 phone:text-amber-400"
-                    >
-                      {phone ? (
-                        // The mock's face: an 18px two-bar icon while running,
-                        // a 10.5px "Resume" word while paused (proto:547, 184).
-                        subAgent.pause === "running" ? (
-                          <svg
-                            aria-hidden
-                            width="18"
-                            height="18"
-                            viewBox="0 0 24 24"
-                            fill="currentColor"
-                          >
-                            <rect x="6" y="5" width="4" height="14" rx="1.2" />
-                            <rect x="14" y="5" width="4" height="14" rx="1.2" />
-                          </svg>
-                        ) : (
-                          <span className="text-[10.5px] font-bold tracking-[0.02em]">
-                            Resume
-                          </span>
-                        )
-                      ) : (
-                        <span className="text-xs leading-none">
-                          {subAgent.pause === "running" ? "⏸" : "▶"}
-                        </span>
-                      )}
-                    </button>
+              {/* Pause/Resume: always mounted while running and pausable,
+                  on both faces — content only adds the Queue button. */}
+              {isRunning && subAgent?.pausable && (
+                <button
+                  {...keepTextareaFocus}
+                  onClick={subAgent.pause === "running" ? onPause : onResume}
+                  title={
+                    subAgent.pause === "running"
+                      ? "Pause sub-agent after its current step"
+                      : "Resume sub-agent"
+                  }
+                  aria-label={subAgent.pause === "running" ? "Pause" : "Resume"}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-950/70 text-amber-300 hover:bg-amber-900/70 phone:m-px phone:mr-0.5 phone:h-[42px] phone:w-[42px] phone:rounded-full phone:bg-amber-500/14 phone:text-amber-400"
+                >
+                  {phone ? (
+                    subAgent.pause === "running" ? (
+                      <svg
+                        aria-hidden
+                        width="18"
+                        height="18"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                      >
+                        <rect x="6" y="5" width="4" height="14" rx="1.2" />
+                        <rect x="14" y="5" width="4" height="14" rx="1.2" />
+                      </svg>
+                    ) : (
+                      <span className="text-[10.5px] font-bold tracking-[0.02em]">
+                        Resume
+                      </span>
+                    )
+                  ) : (
+                    <span className="text-xs leading-none">
+                      {subAgent.pause === "running" ? "⏸" : "▶"}
+                    </span>
                   )}
-                  <button
-                    {...keepTextareaFocus}
-                    onClick={onStop}
-                    title={stopLabel}
-                    aria-label={stopLabel}
-                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-red-950/70 hover:bg-red-900/70 phone:m-px phone:h-[42px] phone:w-[42px] phone:rounded-full phone:bg-red-600/18 ${
-                      // A graceful stop is armed: a subtle pulse + ring on the
-                      // existing red surface says "press again to stop now".
-                      stopPending ? "animate-pulse ring-2 ring-red-500/60" : ""
-                    }`}
-                  >
-                    <span className="h-2.5 w-2.5 rounded-[2px] bg-red-400 phone:h-3.5 phone:w-3.5 phone:rounded-[3px] phone:bg-red-600" />
-                  </button>
-                </>
-              ) : phone && !hasContent ? null : (
+                </button>
+              )}
+              {/* Stop: always mounted while running, on both faces. */}
+              {isRunning && (
+                <button
+                  {...keepTextareaFocus}
+                  onClick={onStop}
+                  title={stopLabel}
+                  aria-label={stopLabel}
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-red-950/70 hover:bg-red-900/70 phone:m-px phone:h-[42px] phone:w-[42px] phone:rounded-full phone:bg-red-600/18 ${
+                    stopPending ? "animate-pulse ring-2 ring-red-500/60" : ""
+                  }`}
+                >
+                  <span className="h-2.5 w-2.5 rounded-[2px] bg-red-400 phone:h-3.5 phone:w-3.5 phone:rounded-[3px] phone:bg-red-600" />
+                </button>
+              )}
+              {/* Queue/Send: Queue when running with content, after Pause/Stop
+                  (right-most); Send when idle (phone face shows no button when
+                  idle and empty). */}
+              {isRunning && hasContent ? (
+                <button
+                  {...keepTextareaFocus}
+                  onClick={submit}
+                  disabled={!canSend}
+                  title={sendBlockedReason}
+                  className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-emerald-600 disabled:opacity-40 phone:m-px phone:h-[42px] phone:shrink-0 phone:rounded-[21px] phone:bg-emerald-700 phone:px-5 phone:py-0 phone:text-[15px] phone:font-semibold"
+                >
+                  {actionLabel}
+                </button>
+              ) : isRunning ? null : phone && !hasContent ? null : (
                 <button
                   {...keepTextareaFocus}
                   onClick={submit}
