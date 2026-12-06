@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 use crate::consts::{PROBE_TIMEOUT, RUN_TIMEOUT};
-use crate::env::sanitize_env;
+use crate::env::child_env;
 
 /// THE only process constructor in this crate: every child goes through
 /// it, and on Windows it is created with the `CREATE_NO_WINDOW` flag, so
@@ -81,8 +81,6 @@ pub enum Signal {
 pub struct SpawnSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// Added on top of the sanitized base env.
-    pub extra_env: Vec<(String, String)>,
     /// Truncated, 0600, receives stdout+stderr.
     pub log: PathBuf,
 }
@@ -118,29 +116,42 @@ pub trait Sys: Send {
     fn now(&self) -> std::time::Instant;
 }
 
-/// The real implementation. `base_env` =
-/// `sanitize_env(std::env::vars_os())` at construction.
+/// The real implementation. `child_env` =
+/// `env::child_env(std::env::vars_os())` at construction: the sanitized
+/// parent with the web token removed and `PEAKBOT_NO_OPEN=1` appended.
+/// Captured once; later parent mutations are not observed.
 pub struct RealSys {
-    base_env: Vec<(OsString, OsString)>,
+    child_env: Vec<(OsString, OsString)>,
     run_timeout: Duration,
 }
 
 impl RealSys {
+    /// Capture the child environment once from the current process env.
     pub fn new() -> RealSys {
         Self {
-            base_env: sanitize_env(std::env::vars_os()),
+            child_env: child_env(std::env::vars_os()),
             run_timeout: RUN_TIMEOUT,
         }
     }
 
-    /// **Test-only addition, REQUIRED for §7 C8** (flagged in the T1
-    /// report): overrides the `run` timeout so the "run timeout kills"
-    /// integration test does not wait the full 60 s `RUN_TIMEOUT`. Not
-    /// part of the locked §5.1 surface.
+    /// Overrides the `run` timeout (test-only helper). Not part of the
+    /// locked §5.1 surface.
     pub fn with_run_timeout(timeout: Duration) -> RealSys {
         Self {
-            base_env: sanitize_env(std::env::vars_os()),
+            child_env: child_env(std::env::vars_os()),
             run_timeout: timeout,
+        }
+    }
+
+    /// **Test-only addition:** overrides the child environment and the
+    /// `run` timeout so integration tests can use deterministic env
+    /// values without mutating the actual process environment. Not
+    /// part of the locked §5.1 surface.
+    #[cfg(test)]
+    fn with_env(parent_env: Vec<(OsString, OsString)>) -> RealSys {
+        Self {
+            child_env: child_env(parent_env),
+            run_timeout: RUN_TIMEOUT,
         }
     }
 }
@@ -152,7 +163,7 @@ impl Default for RealSys {
 }
 
 impl Sys for RealSys {
-    /// `env_clear` + base env + `PEAKBOT_NO_OPEN=1`, stdin null,
+    /// `env_clear` + `child_env`, stdin null,
     /// stdout/stderr piped and drained on two reader threads, `try_wait`
     /// polled until the timeout then kill → `Err(TimedOut)`. `NotFound`
     /// if the program is missing.
@@ -163,8 +174,7 @@ impl Sys for RealSys {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear()
-            .envs(self.base_env.iter().cloned())
-            .env("PEAKBOT_NO_OPEN", "1")
+            .envs(self.child_env.iter().cloned())
             .spawn()?;
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
@@ -203,7 +213,7 @@ impl Sys for RealSys {
         }
     }
 
-    /// `env_clear` + base env + `extra_env`, stdin null, stdout+stderr
+    /// `env_clear` + `child_env`, stdin null, stdout+stderr
     /// → `spec.log` (truncated, 0600 on unix).
     fn spawn(&self, spec: SpawnSpec) -> io::Result<Box<dyn Child>> {
         if let Some(parent) = spec.log.parent() {
@@ -225,8 +235,7 @@ impl Sys for RealSys {
             .stdout(Stdio::from(log_file.try_clone()?))
             .stderr(Stdio::from(log_file))
             .env_clear()
-            .envs(self.base_env.iter().cloned())
-            .envs(spec.extra_env.iter().cloned())
+            .envs(self.child_env.iter().cloned())
             .spawn()?;
         Ok(Box::new(RealChild(child)))
     }
@@ -303,6 +312,8 @@ impl Sys for RealSys {
         {
             let out = command("ps")
                 .args(["-o", "command=", "-p", &pid.to_string()])
+                .env_clear()
+                .envs(self.child_env.iter().cloned())
                 .output()
                 .ok()?;
             if !out.status.success() {
@@ -323,6 +334,8 @@ impl Sys for RealSys {
                     "get",
                     "CommandLine",
                 ])
+                .env_clear()
+                .envs(self.child_env.iter().cloned())
                 .output()
                 .ok()?;
             let cmd = String::from_utf8_lossy(&out.stdout)
@@ -353,6 +366,8 @@ impl Sys for RealSys {
             };
             let _ = command("taskkill")
                 .args(&args)
+                .env_clear()
+                .envs(self.child_env.iter().cloned())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -406,4 +421,210 @@ fn drain(mut reader: impl Read + Send + 'static) -> String {
     let mut s = String::new();
     let _ = reader.read_to_string(&mut s);
     s
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Issue #502: the actual child process (via real `run`) must see
+    /// the AppImage-sanitized env — not the raw parent env. The
+    /// `with_env` test seam injects a deterministic parent env so the
+    /// test is CI-deterministic.
+    ///
+    /// Proves (real child, no FakeSys):
+    ///   - LD_LIBRARY_PATH AppImage entries stripped
+    ///   - PEAKBOT_WEB_TOKEN removed
+    ///   - PEAKBOT_NO_OPEN=1 present
+    ///   - PATH AppImage entries stripped
+    #[test]
+    fn real_sys_child_env_is_sanitized_and_overlaid() {
+        // Build an AppImage-shaped parent env via the test seam.
+        let parent: Vec<(OsString, OsString)> = vec![
+            ("APPDIR".into(), "/tmp/.mount_real".into()),
+            ("APPIMAGE".into(), "/tmp/x.AppImage".into()),
+            ("ARGV0".into(), "peakbot-desktop".into()),
+            ("OWD".into(), "/tmp".into()),
+            (
+                "PATH".into(),
+                "/tmp/.mount_real/usr/bin:/usr/bin:/opt/local/bin".into(),
+            ),
+            (
+                "LD_LIBRARY_PATH".into(),
+                "/tmp/.mount_real/usr/lib:/usr/lib/x86_64-linux-gnu".into(),
+            ),
+            ("HOME".into(), "/home/u".into()),
+            ("PEAKBOT_WEB_TOKEN".into(), "real-secret".into()),
+            ("PEAKBOT_NO_OPEN".into(), "0".into()),
+        ];
+
+        // with_env is the test-only seam for injecting a parent env
+        // into RealSys (required for #502 deterministic tests).
+        let sys = RealSys::with_env(parent);
+
+        // Child command: `env` prints the full environment.
+        let out = sys.run(Path::new("env"), &[]).expect("env command runs");
+
+        // Build a map of the child's env for assertions.
+        let child_env: std::collections::HashMap<String, String> = out
+            .stdout
+            .lines()
+            .filter_map(|l| {
+                let parts: Vec<&str> = l.splitn(2, '=').collect();
+                if parts.len() == 2 {
+                    Some((parts[0].to_string(), parts[1].to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // APPDIR plumbing must be gone.
+        for key in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+            assert!(
+                !child_env.contains_key(key),
+                "{key} must be removed in the child env; child saw: {:?}",
+                child_env.get(key)
+            );
+        }
+
+        // PATH: non-AppImage entries only.
+        let child_path = child_env
+            .get("PATH")
+            .expect("PATH must be present in child env");
+        assert!(
+            !child_path.starts_with("/tmp/.mount_real"),
+            "PATH must not start with an APPDIR entry; got {child_path:?}"
+        );
+        assert!(
+            child_path.contains("/usr/bin"),
+            "PATH must keep non-APPDIR entries; got {child_path:?}"
+        );
+
+        // LD_LIBRARY_PATH: non-AppImage entries only.
+        let child_ld = child_env
+            .get("LD_LIBRARY_PATH")
+            .expect("LD_LIBRARY_PATH must be present in child env");
+        assert!(
+            !child_ld.starts_with("/tmp/.mount_real"),
+            "LD_LIBRARY_PATH must not start with an APPDIR entry; got {child_ld:?}"
+        );
+        assert!(
+            child_ld.contains("/usr/lib/x86_64-linux-gnu"),
+            "LD_LIBRARY_PATH must keep non-APPDIR entries; got {child_ld:?}"
+        );
+
+        // Token removed.
+        assert!(
+            !child_env.contains_key("PEAKBOT_WEB_TOKEN"),
+            "PEAKBOT_WEB_TOKEN must be removed; child saw: {:?}",
+            child_env.get("PEAKBOT_WEB_TOKEN")
+        );
+
+        // No-open normalized to exactly 1.
+        assert_eq!(
+            child_env.get("PEAKBOT_NO_OPEN"),
+            Some(&"1".to_string()),
+            "PEAKBOT_NO_OPEN must be exactly 1; child saw: {:?}",
+            child_env.get("PEAKBOT_NO_OPEN")
+        );
+    }
+
+    /// Same as above but via `spawn` — the session child's env path
+    /// (the original #502 bug). The spawned child writes its env to
+    /// a file; the parent reads it back and asserts.
+    #[test]
+    fn real_sys_spawn_child_env_is_sanitized_and_overlaid() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join("child_env.txt");
+        let log_file = dir.path().join("session.log");
+
+        // The child command: write the env to env_file, exit 0.
+        let script = dir.path().join("write_env.sh");
+        let script_body = format!("#!/bin/sh\nenv > {}\n", env_file.to_string_lossy());
+        std::fs::write(&script, script_body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Build an AppImage-shaped parent env via the test seam.
+        let parent: Vec<(OsString, OsString)> = vec![
+            ("APPDIR".into(), "/tmp/.mount_spawn".into()),
+            ("APPIMAGE".into(), "/tmp/y.AppImage".into()),
+            ("ARGV0".into(), "peakbot-desktop".into()),
+            ("OWD".into(), "/tmp".into()),
+            ("PATH".into(), "/tmp/.mount_spawn/usr/bin:/usr/bin".into()),
+            (
+                "LD_LIBRARY_PATH".into(),
+                "/tmp/.mount_spawn/usr/lib:/usr/lib/x86_64-linux-gnu".into(),
+            ),
+            ("HOME".into(), "/home/u".into()),
+            ("PEAKBOT_WEB_TOKEN".into(), "spawn-secret".into()),
+            ("PEAKBOT_NO_OPEN".into(), "0".into()),
+        ];
+
+        let sys = RealSys::with_env(parent);
+
+        let mut child = sys
+            .spawn(SpawnSpec {
+                program: script,
+                args: vec![],
+                log: log_file,
+            })
+            .expect("spawn the child");
+
+        // Wait for the child to exit (it's fast).
+        let exit = loop {
+            if let Some(code) = child.try_wait().unwrap() {
+                break code;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(exit, Some(0), "the child must exit 0");
+
+        // Read the env the child saw.
+        let child_env_text = std::fs::read_to_string(&env_file).expect("read child env");
+        let child_env: std::collections::HashMap<String, String> = child_env_text
+            .lines()
+            .filter_map(|l| {
+                let parts: Vec<&str> = l.splitn(2, '=').collect();
+                if parts.len() == 2 {
+                    Some((parts[0].to_string(), parts[1].to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Same assertions as the `run` test.
+        for key in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+            assert!(
+                !child_env.contains_key(key),
+                "spawned child must not see {key}"
+            );
+        }
+        assert!(
+            !child_env.contains_key("PEAKBOT_WEB_TOKEN"),
+            "spawned child must not see PEAKBOT_WEB_TOKEN"
+        );
+        assert_eq!(
+            child_env.get("PEAKBOT_NO_OPEN"),
+            Some(&"1".to_string()),
+            "spawned child must see PEAKBOT_NO_OPEN=1"
+        );
+        let child_path = child_env
+            .get("PATH")
+            .expect("PATH present in spawned child");
+        assert!(
+            !child_path.starts_with("/tmp/.mount_spawn"),
+            "spawned child PATH must not start with APPDIR entry"
+        );
+        let child_ld = child_env
+            .get("LD_LIBRARY_PATH")
+            .expect("LD_LIBRARY_PATH present in spawned child");
+        assert!(
+            !child_ld.starts_with("/tmp/.mount_spawn"),
+            "spawned child LD_LIBRARY_PATH must not start with APPDIR entry"
+        );
+    }
 }

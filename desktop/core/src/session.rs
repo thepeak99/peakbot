@@ -9,21 +9,6 @@ pub fn session_args() -> Vec<String> {
     Vec::new()
 }
 
-/// The session child's env: the parent env with any inherited
-/// `PEAKBOT_WEB_TOKEN` REMOVED and `PEAKBOT_NO_OPEN=1` (spec §8.4) —
-/// so the server and the desktop read the same token from config.yaml.
-/// A pre-existing `PEAKBOT_NO_OPEN` is normalized to exactly `1`, once.
-pub fn session_env(parent_env: &[(String, String)]) -> Vec<(String, String)> {
-    let mut env = parent_env
-        .iter()
-        .filter(|(k, _)| k != "PEAKBOT_WEB_TOKEN")
-        .cloned()
-        .collect::<Vec<_>>();
-    env.retain(|(k, _)| k != "PEAKBOT_NO_OPEN");
-    env.push(("PEAKBOT_NO_OPEN".to_string(), "1".to_string()));
-    env
-}
-
 /// `pidfile` content: `pid=<u32>\nexe=<sidecar path>\n`. The exe is
 /// recorded at spawn, so the reaper can identify the child even when the
 /// app now runs from a different path (a new AppImage mount).
@@ -97,63 +82,6 @@ mod tests {
             session_args(),
             Vec::<String>::new(),
             "no --bind/--tls/--token in argv; general.web is the source"
-        );
-    }
-
-    // T15a (spec §8.4): the child env is the parent env with an inherited
-    // `PEAKBOT_WEB_TOKEN` REMOVED and `PEAKBOT_NO_OPEN=1` — so the server
-    // and the desktop read the same token from config.yaml. ASSUMED new
-    // signature: `pub fn session_env(parent_env: &[(String, String)])
-    // -> Vec<(String, String)>` (the old `Option<&Token>` form is deleted
-    // by T15b).
-    #[test]
-    fn env_strips_inherited_token() {
-        let parent = vec![
-            ("PATH".to_string(), "/usr/bin".to_string()),
-            (
-                "PEAKBOT_WEB_TOKEN".to_string(),
-                "inherited-secret".to_string(),
-            ),
-        ];
-        let env = session_env(&parent);
-        assert!(
-            !env.iter().any(|(k, _)| k == "PEAKBOT_WEB_TOKEN"),
-            "inherited PEAKBOT_WEB_TOKEN must be removed; got {env:?}"
-        );
-        assert!(
-            env.iter().any(|(k, v)| k == "PEAKBOT_NO_OPEN" && v == "1"),
-            "PEAKBOT_NO_OPEN=1 must be present; got {env:?}"
-        );
-        assert!(
-            env.iter().any(|(k, v)| k == "PATH" && v == "/usr/bin"),
-            "unrelated parent vars are kept; got {env:?}"
-        );
-
-        // No inherited token: PEAKBOT_NO_OPEN=1 on top of the parent.
-        let env = session_env(&[("PATH".to_string(), "/usr/bin".to_string())]);
-        assert!(
-            !env.iter().any(|(k, _)| k == "PEAKBOT_WEB_TOKEN"),
-            "got {env:?}"
-        );
-        assert!(
-            env.iter().any(|(k, v)| k == "PEAKBOT_NO_OPEN" && v == "1"),
-            "got {env:?}"
-        );
-
-        // A pre-existing PEAKBOT_NO_OPEN is normalized to exactly "1"
-        // (once, no duplicates).
-        let env = session_env(&[("PEAKBOT_NO_OPEN".to_string(), "0".to_string())]);
-        assert_eq!(
-            env,
-            vec![("PEAKBOT_NO_OPEN".to_string(), "1".to_string())],
-            "PEAKBOT_NO_OPEN must be exactly 1, once; got {env:?}"
-        );
-
-        // Empty parent env.
-        assert_eq!(
-            session_env(&[]),
-            vec![("PEAKBOT_NO_OPEN".to_string(), "1".to_string())],
-            "empty parent ⇒ just PEAKBOT_NO_OPEN=1"
         );
     }
 

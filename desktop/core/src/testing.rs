@@ -38,7 +38,6 @@ pub enum Effect {
         pid: u32,
         program: PathBuf,
         args: Vec<String>,
-        extra_env: Vec<(String, String)>,
         log: PathBuf,
     },
     Signal {
@@ -284,7 +283,6 @@ impl Sys for FakeSys {
             pid,
             program: spec.program.clone(),
             args: spec.args.clone(),
-            extra_env: spec.extra_env.clone(),
             log: spec.log.clone(),
         });
         let mut cs = child_spec;

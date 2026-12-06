@@ -19,6 +19,7 @@ This file is the working draft for the next release. When a version is tagged, t
 
 ### Fixes
 
+- Desktop (AppImage): children spawned by the desktop app now receive a sanitized environment that removes AppImage-specific variables, preserving normal host tools like git, podman, and Python. The web session token is now removed from the environment of all desktop children, including version checks, service commands, and process-inspection calls — uniform hygiene that eliminates accidental token exposure.
 - Images: view_image results and assistant screenshots no longer stay blank after the temp image cache fills up or is cleared — cache writes are now atomic, an empty cache file is never served (and never cached as a broken image), and reopening a conversation rebuilds any missing image file from the transcript itself.
 - Mobile: the Shifu mark moved from the conversation header to the top-left of the Chats list; title/layout is kept by letting the machine label truncate on narrow multi-machine screens.
 - Linux/glibc: PeakBot now sets the `M_ARENA_MAX` allocator cap to 2 (the default on most systems is CPUs×8) before spinning up any worker threads, reducing and bounding the per-CPU heap fragmentation that made large long-running sessions grow much more than their working data. A non-empty `MALLOC_ARENA_MAX` environment variable is respected as the override/escape hatch; when the cap is applied the optimization logs at debug level.
