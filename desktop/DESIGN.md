@@ -365,6 +365,18 @@ loop:
 - (amended #377, in-window since 0.24) Reserved URL `peakbot-desktop:restart` → `NavDecision::Restart` (wins over the allowed backend origin): the navigation is blocked and the glue sends `Action::Restart` to the controller (session child relaunch — never the desktop app). Every other `peakbot-desktop:` URL stays `Block`.
 
 ### 4.9 Environment for every sidecar invocation
+
+Every desktop child process — session sidecar, version check, service commands, `ps`/`wmic`, `taskkill` — receives the same centrally built environment:
+
+```
+child_env = sanitize_env(parent)
+             - PEAKBOT_WEB_TOKEN
+             - any inherited PEAKBOT_NO_OPEN
+             + exactly one PEAKBOT_NO_OPEN=1
+```
+
+`RealSys` captures `child_env` once at construction from `std::env::vars_os()` (after `main()`'s early setup). Later parent mutations are not observed. This is a design invariant, not a per-spawn policy — there is no `extra_env` field and no per-child override.
+
 `sanitize_env(parent)` (pure): if `APPDIR` is set, drop `APPDIR, APPIMAGE, ARGV0, OWD`; for
 `PATH, LD_LIBRARY_PATH, XDG_DATA_DIRS, GST_PLUGIN_SYSTEM_PATH, GST_PLUGIN_PATH, GIO_EXTRA_MODULES`
 remove `:`-entries under `$APPDIR` (drop the var if nothing remains); drop any *other* var whose
@@ -372,8 +384,12 @@ value contains `$APPDIR`. No `APPDIR` → env unchanged. (DESIGN §4.12: a
 `FONTCONFIG_FILE` whose file name starts with `peakbot-desktop-fonts-` is
 also dropped under `APPDIR` — the pid-scoped path dies with the app; the
 sidecar uses the host fontconfig.) Rationale: the agent spawns user shells;
-AppImage plumbing must not leak into them. Session spawn adds `PEAKBOT_WEB_TOKEN`, `PEAKBOT_NO_OPEN=1`;
-short-lived commands add `PEAKBOT_NO_OPEN=1` only.
+AppImage plumbing must not leak into them. Non-UTF-8 values are preserved via `OsString`.
+
+The web token is removed from all desktop children, including `run()` children, so the token never
+appears in the environment of version checks, service commands, or process-inspection calls. This
+is uniform hygiene: the child never needs the desktop's token (the server reads it from `config.yaml`
+itself), and removing it eliminates an entire class of accidental leaks.
 
 ### 4.10 Linux webkit default
 First statement of `main()` (before any thread): if Linux and `WEBKIT_DISABLE_DMABUF_RENDERER` is
@@ -439,8 +455,8 @@ pub enum Signal { Interrupt, Kill }
 pub struct SpawnSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
-    pub extra_env: Vec<(String, String)>,   // added on top of the sanitized base env
-    pub log: PathBuf,                       // truncated, 0600, receives stdout+stderr
+    /// Truncated, 0600, receives stdout+stderr.
+    pub log: PathBuf,
 }
 
 pub trait Child: Send {
@@ -463,12 +479,10 @@ pub trait Sys: Send {
     fn now(&self) -> std::time::Instant;
 }
 
-pub struct RealSys { base_env: Vec<(OsString, OsString)> }   // = sanitize_env(std::env::vars_os()) at construction
+pub struct RealSys { child_env: Vec<(OsString, OsString)>, run_timeout: Duration }   // child_env = child_env(std::env::vars_os()) at construction
 impl RealSys { pub fn new() -> RealSys; }
 ```
-`RealSys::run`: `env_clear().envs(base_env).env("PEAKBOT_NO_OPEN","1")`, stdin null, stdout/stderr
-piped and drained on two reader threads, `try_wait` poll until `RUN_TIMEOUT` then kill →
-`Err(io::ErrorKind::TimedOut)`. `probe` uses `ureq` (no TLS features) for `http` URLs; for `https` URLs it is `TcpStream::connect_timeout(127.0.0.1:port, PROBE_TIMEOUT)` → `Listening` / `Unreachable` (amended #377).
+`RealSys::run` and `spawn` use `env_clear().envs(child_env)` — the same sanitized env with the token removed and `PEAKBOT_NO_OPEN=1` for every child.
 
 ### 5.2 Pure functions (each unit-tested)
 ```rust
@@ -480,8 +494,7 @@ pub fn service_uninstall_args() -> [&'static str; 2]; // ["service","uninstall"]
 pub fn is_service_installed(out: &RunOutput) -> bool;  // exit 0 AND a trimmed line `Installed: true` (any State)
 pub fn remove_old_service_dialog() -> Dialog;          // shown on start when is_service_installed
 // session
-pub fn session_args(port: u16, s: Settings) -> Vec<String>;        // ["--bind", "{bind_host}:<port>"] + ["--tls"]? (amended #377)
-pub fn session_env(token: Option<&Token>) -> Vec<(String,String)>; // [("PEAKBOT_WEB_TOKEN",tok)]? + ("PEAKBOT_NO_OPEN","1")
+pub fn session_args() -> Vec<String>;        // [] — no web flags
 pub struct PidRecord { pub pid: u32, pub port: u16 }
 impl PidRecord { pub fn render(&self) -> String; pub fn parse(s: &str) -> Option<PidRecord>; }
 pub fn is_our_sidecar(cmdline: &str, rec: &PidRecord) -> bool;
@@ -1020,7 +1033,7 @@ Order matters: T-tasks (tests) precede the C-tasks they cover (RED → GREEN).
 16. Arg builders return the exact arrays of §5.2.
 
 **session**
-17. `session_args(7824)` = `["--bind","127.0.0.1:7824"]`; `session_env` contains exactly the two vars.
+17. `session_args()` = `[]` (empty; no `--bind`/`--tls`/`--token` — the child reads `general.web` from config.yaml itself).
 18. `PidRecord` roundtrip; parse rejects missing port, non-numeric pid, empty.
 19. `is_our_sidecar`: `/tmp/.mount_x/usr/bin/peakbot --bind 127.0.0.1:7824` + port 7824 → true; port 7825 → false; `/usr/bin/vim --bind 127.0.0.1:7824` → false; `peakbot service status` → false.
 20. `classify_early_exit(Some(1), "...127.0.0.1:7824 is already in use — ...")` → PortTaken; other text → Crashed; `None` code + no text → Crashed.
@@ -1066,7 +1079,7 @@ Order matters: T-tasks (tests) precede the C-tasks they cover (RED → GREEN).
 **controller (FakeSys + FakeUi)**
 38. Sidecar missing (`run` → NotFound) → Failed(SidecarMissing{path}); no spawn.
 39. `--version` prints garbage → Failed(SidecarBroken).
-40. Happy session: NotInstalled; 7824 free → spawn args `--bind 127.0.0.1:7824`, extra_env has token + NO_OPEN, pidfile written `pid/port`, probe 200 → Ready(Session{7824}); phases emitted in order CheckingBundled, CheckingService, StartingSession, WaitingForBackend, Ready.
+40. Happy session: NotInstalled; spawn args `[]` (empty, no web flags); env is the parent env minus `PEAKBOT_WEB_TOKEN` plus `PEAKBOT_NO_OPEN=1`; pidfile written `pid=<pid>\nexe=<path>`; probe 200 → Ready(Session{target}); phases emitted in order CheckingBundled, CheckingService, StartingSession, WaitingForBackend, Ready.
 41. 7824 busy → uses `free_port()` result.
 42. First child exits with "already in use" in log → second attempt on a new port → Ready; 3 failures → Failed(PortUnavailable).
 43. Child exits with other output → Failed(SessionExited) carrying log tail; pidfile removed.

@@ -297,7 +297,6 @@ impl<S: Sys, U: Ui> Controller<S, U> {
         let spec = SpawnSpec {
             program: self.paths.sidecar.clone(),
             args: session::session_args(),
-            extra_env: session::session_env(&std::env::vars().collect::<Vec<_>>()),
             log: self.paths.session_log(),
         };
         let mut child = match self.sys.spawn(spec) {
@@ -670,22 +669,6 @@ mod tests {
         let spawns = sys.spawned_specs();
         assert_eq!(spawns.len(), 1, "exactly one spawn");
         assert!(spawns[0].args.is_empty(), "no --bind/--tls/--token");
-        assert!(
-            spawns[0]
-                .extra_env
-                .iter()
-                .all(|(k, _)| k != "PEAKBOT_WEB_TOKEN"),
-            "the child env carries no token; got {:?}",
-            spawns[0].extra_env
-        );
-        assert!(
-            spawns[0]
-                .extra_env
-                .iter()
-                .any(|(k, v)| k == "PEAKBOT_NO_OPEN" && v == "1"),
-            "spawn env must carry PEAKBOT_NO_OPEN=1; got {:?}",
-            spawns[0].extra_env
-        );
         assert_eq!(
             sys.file(Path::new(CONFIG_YAML)),
             Some(web_yaml("127.0.0.1:7823", Some("seeded-token"))),
@@ -1994,16 +1977,6 @@ mod tests {
             "declined-replace is retired; events: {:?}",
             sys.events()
         );
-        for spec in sys.spawned_specs() {
-            assert!(spec.args.is_empty(), "no web flags; got {:?}", spec.args);
-            assert!(
-                spec.extra_env.iter().all(|(k, v)| k != "PEAKBOT_WEB_TOKEN"
-                    && !v.contains("cfg-token")
-                    && !v.contains("file-token")),
-                "no token in the child env; got {:?}",
-                spec.extra_env
-            );
-        }
         for r in sys.run_args() {
             assert!(
                 r.iter().all(|a| !a.contains("token")),

@@ -97,6 +97,22 @@ pub fn webkit_dmabuf_default(existing: Option<&OsStr>) -> Option<(&'static str, 
     }
 }
 
+/// The environment for every desktop child: sanitize the parent,
+/// remove any inherited `PEAKBOT_WEB_TOKEN`, normalize
+/// `PEAKBOT_NO_OPEN` to exactly `1`. The child must never see the
+/// desktop's web token, and must never try to open the backend URL.
+pub(crate) fn child_env(
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    let sanitized = sanitize_env(parent);
+    let mut out = sanitized
+        .into_iter()
+        .filter(|(k, _)| k != "PEAKBOT_WEB_TOKEN" && k != "PEAKBOT_NO_OPEN")
+        .collect::<Vec<_>>();
+    out.push((OsString::from("PEAKBOT_NO_OPEN"), OsString::from("1")));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +245,172 @@ mod tests {
         let input = kv(&[("FONTCONFIG_FILE", generated.as_str()), ("HOME", "/home/u")]);
         let out = sanitize_env(input.clone());
         assert_eq!(out, input, "no APPDIR ⇒ unchanged; got {out:?}");
+    }
+
+    // ====================================================================
+    // Issue #502: child_env composition (sanitize + token/no-open overlay)
+    // ====================================================================
+    //
+    // Contract: child_env(parent) = sanitize_env(parent)
+    //           - PEAKBOT_WEB_TOKEN
+    //           - any inherited PEAKBOT_NO_OPEN
+    //           + exactly one PEAKBOT_NO_OPEN=1
+    //
+    // sanitize_env preserves non-APPDIR PATH/LD_LIBRARY_PATH entries and
+    // order; preserves non-UTF-8 values via OsString; drops the generated
+    // FONTCONFIG_FILE under APPDIR. child_env adds the token/no-open
+    // overlay on top of that, regardless of APPDIR presence.
+
+    #[test]
+    fn child_env_composition_under_appdir() {
+        use crate::fontconfig::GENERATED_CONF_PREFIX;
+        let generated = format!("/run/user/1000/{GENERATED_CONF_PREFIX}7.conf");
+
+        // Build an AppImage-shaped parent: plumbing vars, AppImage path
+        // entries, generated fontconfig, inherited token + no-open, plus
+        // legitimate user PATH entries.
+        let mut parent = kv(&[
+            ("APPDIR", "/tmp/.mount_x"),
+            ("APPIMAGE", "/tmp/x.AppImage"),
+            ("ARGV0", "peakbot-desktop"),
+            ("OWD", "/tmp"),
+            (
+                "PATH",
+                "/tmp/.mount_x/usr/bin:/usr/bin:/opt/local/bin:/tmp/.mount_x/bin",
+            ),
+            (
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_x/usr/lib:/usr/lib/x86_64-linux-gnu:/tmp/.mount_x/lib",
+            ),
+            ("HOME", "/home/u"),
+            ("DISPLAY", ":0"),
+            ("PEAKBOT_WEB_TOKEN", "inherited-secret"),
+            ("PEAKBOT_NO_OPEN", "0"),
+            ("FONTCONFIG_FILE", generated.as_str()),
+        ]);
+
+        // Non-UTF-8 value (byte 0xFF) to verify OsString preservation.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            parent.push((
+                OsString::from("NONUTF8_KEY"),
+                OsString::from_vec(vec![0x41, 0xFF, 0x42]),
+            ));
+        }
+
+        let child = child_env(parent);
+
+        // APPDIR plumbing must be gone (sanitize_env's job).
+        for key in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+            assert!(
+                !child.iter().any(|(k, _)| k == key),
+                "{key} must be removed; got {child:?}"
+            );
+        }
+
+        // PATH: non-AppImage entries preserved in original order.
+        let child_path = child
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.to_str().unwrap())
+            .expect("PATH must be preserved");
+        assert_eq!(
+            child_path, "/usr/bin:/opt/local/bin",
+            "PATH must keep only non-APPDIR entries in order; got {child_path:?}"
+        );
+
+        // LD_LIBRARY_PATH: same.
+        let child_ld = child
+            .iter()
+            .find(|(k, _)| k == "LD_LIBRARY_PATH")
+            .map(|(_, v)| v.to_str().unwrap())
+            .expect("LD_LIBRARY_PATH must be preserved");
+        assert_eq!(
+            child_ld, "/usr/lib/x86_64-linux-gnu",
+            "LD_LIBRARY_PATH must keep only non-APPDIR entries; got {child_ld:?}"
+        );
+
+        // Token removed, no-open normalized to exactly one =1.
+        assert!(
+            !child.iter().any(|(k, _)| k == "PEAKBOT_WEB_TOKEN"),
+            "PEAKBOT_WEB_TOKEN must be removed; got {child:?}"
+        );
+        let no_open: Vec<_> = child
+            .iter()
+            .filter(|(k, v)| k == "PEAKBOT_NO_OPEN" && v == "1")
+            .collect();
+        assert_eq!(
+            no_open.len(),
+            1,
+            "exactly one PEAKBOT_NO_OPEN=1 must exist; got {child:?}"
+        );
+
+        // Generated FONTCONFIG_FILE dropped (sanitize_env's job).
+        assert!(
+            !child.iter().any(|(k, _)| k == "FONTCONFIG_FILE"),
+            "generated FONTCONFIG_FILE must be dropped under APPDIR; got {child:?}"
+        );
+
+        // Unrelated values preserved.
+        assert!(
+            child.iter().any(|(k, v)| k == "HOME" && v == "/home/u"),
+            "HOME must be preserved; got {child:?}"
+        );
+        assert!(
+            child.iter().any(|(k, v)| k == "DISPLAY" && v == ":0"),
+            "DISPLAY must be preserved; got {child:?}"
+        );
+
+        // Non-UTF-8 value preserved byte-for-byte.
+        #[cfg(unix)]
+        {
+            let child_nonutf8 = child
+                .iter()
+                .find(|(k, _)| k == "NONUTF8_KEY")
+                .expect("NONUTF8_KEY must be preserved");
+            assert_eq!(
+                child_nonutf8.1.as_encoded_bytes(),
+                [0x41, 0xFF, 0x42],
+                "non-UTF-8 values must be preserved byte-for-byte"
+            );
+        }
+    }
+
+    #[test]
+    fn child_env_composition_without_appdir() {
+        // Without APPDIR, sanitize_env is the identity; child_env must
+        // still strip the token and set no-open.
+        let parent = kv(&[
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/u"),
+            ("PEAKBOT_WEB_TOKEN", "secret"),
+            ("PEAKBOT_NO_OPEN", "0"),
+        ]);
+
+        let child = child_env(parent);
+
+        assert!(
+            !child.iter().any(|(k, _)| k == "PEAKBOT_WEB_TOKEN"),
+            "PEAKBOT_WEB_TOKEN must be removed even without APPDIR; got {child:?}"
+        );
+        let no_open: Vec<_> = child
+            .iter()
+            .filter(|(k, v)| k == "PEAKBOT_NO_OPEN" && v == "1")
+            .collect();
+        assert_eq!(
+            no_open.len(),
+            1,
+            "exactly one PEAKBOT_NO_OPEN=1 must exist; got {child:?}"
+        );
+        // Everything else unchanged (sanitize_env identity + overlay).
+        assert!(
+            child.iter().any(|(k, v)| k == "PATH" && v == "/usr/bin"),
+            "PATH must be unchanged; got {child:?}"
+        );
+        assert!(
+            child.iter().any(|(k, v)| k == "HOME" && v == "/home/u"),
+            "HOME must be unchanged; got {child:?}"
+        );
     }
 }

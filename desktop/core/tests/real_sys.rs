@@ -92,7 +92,6 @@ fn real_sys_spawn_interrupt_exits_within_grace() {
         .spawn(SpawnSpec {
             program: script,
             args: vec![],
-            extra_env: vec![],
             log,
         })
         .expect("spawn");
