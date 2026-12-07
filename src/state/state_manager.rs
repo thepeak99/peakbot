@@ -111,6 +111,9 @@ pub struct StateManager {
     // ── Conversation Persistence ──────────────────────────────────────────────
     storage: Option<Arc<dyn ConversationStorage>>,
     current_conversation: Arc<Mutex<Option<Conversation>>>,
+    /// Single-writer gate for `storage` — see [`Self::flush_conversation`].
+    /// Leaf lock: acquired before `state`/`current_conversation`, never under.
+    persist: Mutex<()>,
 
     // ── File uploads (file-uploads design §5.5) ──────────────────────────────
     /// Per-conversation upload store. Built at boot from `config.uploads`
@@ -270,6 +273,7 @@ impl StateManager {
             self_ref: RwLock::new(None),
             storage,
             current_conversation: Arc::new(Mutex::new(None)),
+            persist: Mutex::new(()),
             // Default root + default limits: `create_session` overrides both
             // from the boot config via `with_uploads` before the first turn.
             uploads: crate::attachments::UploadStore::new(
@@ -1233,9 +1237,10 @@ impl StateManager {
     /// turn's one coalesced write, not the turn's only save (the opening user
     /// message, compaction, and a title/rename write on their own boundaries).
     /// The snapshot is whole, so rows left unsaved earlier in the turn ride
-    /// along; rows the async event pump adds *after* this snapshot (a late tool
-    /// result) land at the next boundary. `end_turn` is a snapshot at an
-    /// instant, not a barrier on the event channel.
+    /// along; rows the async event pump adds *after* this snapshot ride only
+    /// on the next boundary — orchestrator tool rows excepted, they
+    /// checkpoint at append (`add_tool_call` / `add_tool_result`). `end_turn`
+    /// is a snapshot at an instant, not a barrier on the event channel.
     pub fn end_turn(&self, outcome: crate::notify::TurnOutcome) {
         let Some(source) = self.open_turn.lock().unwrap().take() else {
             // No turn was open (command backstop): never flush, but still
@@ -1835,8 +1840,12 @@ impl StateManager {
     ///   was the last chance for them — a failure there is unrecoverable.
     pub fn load_conversation(&self, id: Uuid) -> anyhow::Result<()> {
         if let Some(ref storage) = self.storage {
+            // Held for the whole load: the pre-load flush, the swap and
+            // `sync_from_conversation` are one writer, so no concurrent flush
+            // can invert the locks or project the outgoing chat into `conv`.
+            let _persist = self.persist.lock().unwrap();
             let conv = storage.load(id)?;
-            let flush_error = self.flush_conversation(true).err();
+            let flush_error = self.flush_conversation_locked(true).err();
             let conv = if self.get_current_conversation_id() == Some(id) {
                 if let Some(e) = flush_error {
                     // Refusing the reload keeps the live rows; return the error
@@ -1997,7 +2006,18 @@ impl StateManager {
     /// ([`Self::reset_conversation_state`], a cross-id `/load`, controlled
     /// teardown) are **last-chance** writes — after the clear or swap the
     /// outgoing rows are gone, so a failure there is unrecoverable.
+    ///
+    /// Takes `persist` for the whole body: two writers interleaving would
+    /// deadlock (`state.read` → conv vs `sync_from_conversation`'s conv →
+    /// `state.write`) and race `save`'s per-conversation temp path + rename.
     pub(crate) fn flush_conversation(&self, skip_if_empty: bool) -> anyhow::Result<()> {
+        let _persist = self.persist.lock().unwrap();
+        self.flush_conversation_locked(skip_if_empty)
+    }
+
+    /// [`Self::flush_conversation`] with `persist` already held by the caller
+    /// (`load_conversation` flushes inside its own guarded swap region).
+    fn flush_conversation_locked(&self, skip_if_empty: bool) -> anyhow::Result<()> {
         // Decide emptiness from the live chat BEFORE projecting: syncing an
         // empty chat into `current_conversation` would clobber the rows of a
         // conversation that was just flushed and cleared (the `/new` → reload
@@ -2157,7 +2177,10 @@ impl StateManager {
         self.clear_chat();
     }
 
-    /// Sync chat state from current conversation (on load)
+    /// Sync chat state from current conversation (on load). Takes conv →
+    /// `state.write`, the reverse of `sync_to_conversation`; that inversion is
+    /// contained only because every caller holds `persist`, which a flush
+    /// cannot share.
     fn sync_from_conversation(&self) {
         let conv_guard = self.current_conversation.lock().unwrap();
         if let Some(ref conv) = *conv_guard {
@@ -2588,8 +2611,9 @@ impl StateManager {
         self.response.write().unwrap().thinking.clear();
     }
 
-    /// Add a tool call message to chat. The row reaches disk at the turn
-    /// boundary — the transcript in `AppState` is the live copy.
+    /// Add a tool call message to chat. An orchestrator-lane call checkpoints
+    /// itself to disk immediately — crash durability: a killed turn loses no
+    /// tool call. Prose rows keep the turn-boundary save.
     ///
     /// `source` tags the producing lane: [`MessageSource::Human`] for the
     /// orchestrator, [`MessageSource::SubAgent`] for a sub-agent's turn (so
@@ -2619,10 +2643,15 @@ impl StateManager {
                 .unwrap_or_default();
         }
         self.update_chat(msg);
+        // Checkpoint so the call survives a crash mid-tool; best-effort — a
+        // failure only logs, the next boundary retries the whole snapshot.
+        if is_orchestrator && let Err(e) = self.flush_conversation(true) {
+            tracing::error!("checkpoint failed after tool call: {e}");
+        }
     }
 
-    /// Add a tool result message to chat. The row reaches disk at the turn
-    /// boundary — the transcript in `AppState` is the live copy.
+    /// Add a tool result message to chat. An orchestrator-lane result
+    /// checkpoints itself to disk immediately, mirroring [`Self::add_tool_call`].
     ///
     /// `source` tags the producing lane (see [`Self::add_tool_call`]).
     pub fn add_tool_result(
@@ -2633,6 +2662,7 @@ impl StateManager {
         result: String,
         call_id: Option<String>,
     ) {
+        let is_orchestrator = source.is_orchestrator_lane();
         let mut msg =
             ChatMessage::tool_result(&tool_name, &args, &result, call_id).with_source(source);
         // A sub-agent row is already outside the orchestrator's live context:
@@ -2640,6 +2670,11 @@ impl StateManager {
         // guard leaves live orchestrator rows raw; the ref survives either way.
         msg.elide_binary_payload();
         self.update_chat(msg);
+        // Checkpoint so the result survives a crash before the next boundary;
+        // best-effort — a failure only logs.
+        if is_orchestrator && let Err(e) = self.flush_conversation(true) {
+            tracing::error!("checkpoint failed after tool result: {e}");
+        }
     }
 
     /// Answer the orchestrator lane's in-flight call left behind by a turn

@@ -20,15 +20,20 @@ User (terminal / web)
     auto-resume, listing
 ```
 
-**Persistence is turn-boundary.** `AppState.chat` is the live transcript; a
-conversation is projected into storage only at boundaries — the first user
-message (provisional title + list visibility), `end_turn` (a snapshot at an
-instant: late event-pump tool rows land at the next boundary), `/load`, every
-reset/swap verb through `reset_conversation_state` (`/new`, `/model`, `/cd`),
-compaction, `/save`/rename, and controlled teardown. Never per event. The
-single primitive is `StateManager::flush_conversation(skip_if_empty)`; failures
-warn in the live chat, and a later boundary retries the full snapshot while the
-live rows survive — clear, swap and teardown boundaries are last-chance writes.
+**Persistence is turn-boundary, plus orchestrator tool checkpoints.** `AppState.chat`
+is the live transcript; a conversation is projected into storage at the existing
+boundaries — the first user message (provisional title + list visibility),
+`end_turn`, `/load`, every reset/swap verb through
+`reset_conversation_state` (`/new`, `/model`, `/cd`), compaction,
+`/save`/rename, and controlled teardown — and additionally each orchestrator-lane
+ToolCall and ToolResult checkpoints to disk immediately via
+`flush_conversation(true)` (skip_if_empty), so a hard crash mid-turn loses no
+orchestrator tool row. Sub-agent rows never trigger a save but ride along in a
+later full snapshot. The single primitive is
+`StateManager::flush_conversation(skip_if_empty)`: boundary failures warn in
+the live chat, checkpoint failures only log, and a later boundary retries the
+full snapshot while the live rows survive — clear, swap and teardown boundaries
+are last-chance writes.
 
 ## Core Components
 

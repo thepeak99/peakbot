@@ -2,12 +2,14 @@
 //!
 //! These tests capture the approved design: keep the existing atomic full-JSON
 //! FileStorage snapshots; exactly one immediate save on the conversation's
-//! first user message (stamping the provisional title); no per-event saves
-//! thereafter; one flush at each turn boundary (`end_turn`) and each lifecycle
-//! boundary (every reset/swap verb through `reset_conversation_state`, `/load`,
-//! compaction, teardown). Failure recovery: a failed save leaves memory intact
-//! and warns; a later boundary retries the full snapshot only while the live
-//! rows survive — clear, swap and teardown boundaries are last-chance writes.
+//! first user message (stamping the provisional title); on the orchestrator
+//! lane exactly one checkpoint per tool call and per tool result (sub-agent
+//! rows never checkpoint); prose/user/system rows add no saves; one flush at
+//! each turn boundary (`end_turn`) and each lifecycle boundary (every
+//! reset/swap verb through `reset_conversation_state`, `/load`, compaction,
+//! teardown). Failure recovery: a failed save leaves memory intact and warns;
+//! a later boundary retries the full snapshot only while the live rows
+//! survive — clear, swap and teardown boundaries are last-chance writes.
 //!
 //! A "real turn" is opened with `begin_turn`; `end_turn` with no open turn is a
 //! command backstop and must not write (see `no_open_turn_end_turn_saves_zero`).
@@ -254,12 +256,14 @@ fn subsequent_user_messages_save_zero_until_end_turn() {
     );
 }
 
-// ─── Test 3: assistant/tool events save zero until end_turn ─────────────────────
+// ─── Test 3: prose saves zero; orchestrator tool rows checkpoint ─────────────
 
-/// Assistant messages, tool calls, and tool results do NOT trigger saves.
-/// Only the turn boundary does.
+/// Assistant prose, user rows and System rows do NOT trigger saves. On the
+/// orchestrator lane a tool call and its result each checkpoint exactly once —
+/// one full snapshot per row, before `end_turn` — so the counts below are the
+/// call's and the result's checkpoints, never the prose.
 #[test]
-fn assistant_tool_events_save_zero_until_end_turn() {
+fn prose_rows_save_zero_and_orchestrator_tool_rows_checkpoint() {
     let storage = CountingStorage::new();
     let sm = StateManager::new_arc_with_storage(storage.clone());
 
@@ -282,7 +286,7 @@ fn assistant_tool_events_save_zero_until_end_turn() {
         "assistant message must save zero times"
     );
 
-    // Tool call: zero saves.
+    // Tool call: exactly one checkpoint.
     sm.add_tool_call(
         peakbot::ui::app_state::MessageSource::Human,
         None,
@@ -290,9 +294,13 @@ fn assistant_tool_events_save_zero_until_end_turn() {
         r#"{"thought": "thinking..."}"#.to_string(),
         None,
     );
-    assert_eq!(storage.save_count(), 0, "tool call must save zero times");
+    assert_eq!(
+        storage.save_count(),
+        1,
+        "an orchestrator tool call must checkpoint exactly once"
+    );
 
-    // Tool result: zero saves.
+    // Tool result: exactly one checkpoint.
     sm.add_tool_result(
         peakbot::ui::app_state::MessageSource::Human,
         "think".to_string(),
@@ -300,14 +308,18 @@ fn assistant_tool_events_save_zero_until_end_turn() {
         "Thought complete".to_string(),
         None,
     );
-    assert_eq!(storage.save_count(), 0, "tool result must save zero times");
+    assert_eq!(
+        storage.save_count(),
+        2,
+        "an orchestrator tool result must checkpoint exactly once"
+    );
 
     // Another assistant message: zero saves.
     sm.add_assistant_message("Final answer from assistant".to_string());
     assert_eq!(
         storage.save_count(),
-        0,
-        "second assistant message must save zero times"
+        2,
+        "assistant prose after the tool pair must save zero times"
     );
 }
 
@@ -428,11 +440,13 @@ fn final_state_after_end_turn_contains_complete_turn() {
     );
 }
 
-// ─── Test 7: multiple turns each save once ──────────────────────────────────────
+// ─── Test 7: prose turns save once; tool rows add checkpoints ───────────────────
 
-/// Multiple turns each save exactly once at their respective boundaries.
+/// Prose-only turns save exactly once at their boundary. A turn that carries
+/// orchestrator tool rows additionally checkpoints once per call and once per
+/// result, so turn 3's total is boundary + call + result.
 #[test]
-fn multiple_turns_each_save_once() {
+fn prose_turns_save_once_and_tool_turns_add_one_checkpoint_per_tool_row() {
     let storage = CountingStorage::new();
     let sm = StateManager::new_arc_with_storage(storage.clone());
 
@@ -484,8 +498,8 @@ fn multiple_turns_each_save_once() {
     sm.end_turn(peakbot::notify::TurnOutcome::Ok);
     let turn3_saves = storage.save_count();
     assert_eq!(
-        turn3_saves, 1,
-        "turn 3 with tool calls must save exactly once"
+        turn3_saves, 3,
+        "turn 3 saves once for the tool call, once for the tool result, and once at end_turn"
     );
 }
 
@@ -565,13 +579,16 @@ fn failed_save_retries_at_next_boundary() {
     );
 }
 
-// ─── Test 9: interrupted repair defers save to turn boundary ───────────────────
+// ─── Test 9: interrupted repair adds no checkpoint of its own ──────────────────
 
-/// When an interrupted tool call is repaired (close_interrupted_tool_call),
-/// it does NOT trigger an immediate save. The save occurs at the subsequent
-/// real end_turn (or controlled teardown flush).
+/// An orchestrator tool call checkpoints on its own, so the bare call is
+/// durable before any repair. `close_interrupted_tool_call` is a mutation-only
+/// repair: it adds no save, so the repaired result lands at the subsequent real
+/// `end_turn` (or controlled teardown flush). Until then the on-disk snapshot
+/// holds the dangling call, which is exactly what the crash-recovery path
+/// (`sanitize_tool_pairs`) answers with an INTERRUPTED result.
 #[test]
-fn interrupted_repair_defers_save_to_turn_boundary() {
+fn interrupted_repair_adds_no_checkpoint_of_its_own() {
     let storage = CountingStorage::new();
     let sm = StateManager::new_arc_with_storage(storage.clone());
 
@@ -585,15 +602,19 @@ fn interrupted_repair_defers_save_to_turn_boundary() {
     sm.add_user_message("User asks".to_string());
     storage.reset_count();
 
-    // Simulate an interrupted tool call: add tool call, then repair it.
+    // Simulate an interrupted tool call: the call itself checkpoints.
     sm.add_tool_call(
         peakbot::ui::app_state::MessageSource::Human,
         None,
         "bash".to_string(),
         r#"{"command": "echo hello"}"#.to_string(),
-        None,
+        Some("call-1".to_string()),
     );
-    assert_eq!(storage.save_count(), 0, "tool call must save zero times");
+    assert_eq!(
+        storage.save_count(),
+        1,
+        "an orchestrator tool call must checkpoint exactly once"
+    );
 
     assert!(
         sm.close_interrupted_tool_call(),
@@ -601,16 +622,36 @@ fn interrupted_repair_defers_save_to_turn_boundary() {
     );
     assert_eq!(
         storage.save_count(),
-        0,
-        "interrupted repair must save zero times immediately"
+        1,
+        "interrupted repair must add no save of its own"
     );
 
-    // Now end the turn: one save.
+    // The durable snapshot at this instant holds the call and no answer.
+    let id = sm
+        .get_current_conversation_id()
+        .expect("conversation must exist");
+    let dangling = storage.load(id).expect("the call checkpoint loads");
+    assert!(
+        dangling
+            .messages
+            .iter()
+            .any(|m| matches!(m, peakbot::ConversationMessage::ToolCall { .. })),
+        "the dangling orchestrator call must be durable before the repair"
+    );
+    assert!(
+        !dangling
+            .messages
+            .iter()
+            .any(|m| matches!(m, peakbot::ConversationMessage::ToolResult { .. })),
+        "the repair must not be durable until the next boundary"
+    );
+
+    // Now end the turn: one boundary save carrying the repaired pair.
     sm.begin_turn(peakbot::notify::TurnSource::User);
     sm.end_turn(peakbot::notify::TurnOutcome::Stopped);
     assert_eq!(
         storage.save_count(),
-        1,
+        2,
         "end_turn after interrupted repair must save exactly once"
     );
 }
@@ -720,12 +761,14 @@ fn load_target_failure_saves_nothing() {
     );
 }
 
-// ─── Test 12: late rows persist at next boundary ────────────────────────────────
+// ─── Test 12: late orchestrator tool result checkpoints immediately ────────────
 
-/// A tool row added after a successful boundary save (e.g., async tool result
-/// arriving after the turn ended) persists at the next boundary, not immediately.
+/// A tool row added after a successful boundary save (e.g. an async tool
+/// result arriving after `end_turn`) checkpoints immediately when it is on the
+/// orchestrator lane — it must not wait for another turn boundary to become
+/// durable.
 #[test]
-fn late_rows_persist_at_next_boundary() {
+fn late_orchestrator_tool_result_checkpoints_immediately() {
     let storage = CountingStorage::new();
     let sm = StateManager::new_arc_with_storage(storage.clone());
 
@@ -740,67 +783,62 @@ fn late_rows_persist_at_next_boundary() {
     sm.add_user_message("First message".to_string());
     storage.reset_count();
 
-    // Add an assistant message (no save).
-    sm.add_assistant_message("Assistant reply".to_string());
-    assert_eq!(
-        storage.save_count(),
-        0,
-        "assistant message must save zero times"
+    // The orchestrator call checkpoints on its own.
+    sm.add_tool_call(
+        peakbot::ui::app_state::MessageSource::Human,
+        None,
+        "think".to_string(),
+        "{}".to_string(),
+        Some("call-1".to_string()),
     );
+    assert_eq!(storage.save_count(), 1, "tool call must checkpoint once");
+    storage.reset_count();
 
     // End the turn (saves once).
     sm.begin_turn(peakbot::notify::TurnSource::User);
     sm.end_turn(peakbot::notify::TurnOutcome::Ok);
     assert_eq!(storage.save_count(), 1, "end_turn must save once");
+    storage.reset_count();
 
-    // Add a late tool result (simulates async tool result arriving after turn ended).
+    // A late tool result (simulates the async result arriving after the turn
+    // ended) checkpoints immediately, before any further boundary.
     sm.add_tool_result(
         peakbot::ui::app_state::MessageSource::Human,
         "think".to_string(),
         "{}".to_string(),
         "Late result".to_string(),
-        None,
+        Some("call-1".to_string()),
     );
     assert_eq!(
         storage.save_count(),
         1,
-        "late tool result must save zero times immediately"
+        "a late orchestrator tool result must checkpoint immediately"
     );
 
-    // Next boundary should persist the late row.
-    sm.add_user_message("Second turn user".to_string());
-    sm.add_assistant_message("Second turn assistant".to_string());
-    sm.begin_turn(peakbot::notify::TurnSource::User);
-    sm.end_turn(peakbot::notify::TurnOutcome::Ok);
-
-    // Verify the late row was persisted.
+    // No second turn boundary was taken: the late row is already durable.
     let id = sm
         .get_current_conversation_id()
         .expect("conversation must exist");
     let conv = storage.load(id).expect("conversation must be loadable");
-    let has_late_result = conv.messages.iter().any(|m| {
-        matches!(
-            m,
-            peakbot::ConversationMessage::ToolResult {
-                result,
-                ..
-            } if result.contains("Late result")
-        )
-    });
     assert!(
-        has_late_result,
-        "late tool result must be persisted at next boundary"
+        conv.messages.iter().any(|m| matches!(
+            m,
+            peakbot::ConversationMessage::ToolResult { result, .. }
+                if result.contains("Late result")
+        )),
+        "the checkpoint must persist the late tool result"
     );
 }
 
-// ─── Test 13: real controller loop with tool events saves once at boundary ──────
+// ─── Test 13: real controller loop checkpoints tool rows and the boundary ──────
 
 /// The real `AgentRunner::run_loop` (not a hand-driven `DynAgent`): one user
-/// turn with a tool call, then exactly one save at the boundary — and, because
+/// turn with a tool call saves the call's checkpoint, the result's checkpoint,
+/// and the end-of-turn boundary — three full snapshots — and, because
 /// `end_turn` flushes before publishing, the snapshot is already re-loadable
 /// when the `TurnEnd` arrives.
 #[tokio::test(flavor = "multi_thread")]
-async fn full_turn_events_persist_at_boundary() {
+async fn full_turn_events_persist_with_tool_checkpoints() {
     use peakbot::config::UploadsConfig;
     use peakbot::mock::MockResponse;
     use peakbot::notify::{TurnEnd, turn_end_channel};
@@ -926,11 +964,12 @@ profiles:
         "the reloaded snapshot must contain the tool result"
     );
 
-    // Exactly one save for the whole turn — no per-event writes.
+    // One snapshot for the tool call, one for the tool result, one at the
+    // turn boundary — no per-event writes beyond the orchestrator tool rows.
     assert_eq!(
         storage.save_count(),
-        1,
-        "exactly one save at the turn boundary after the real run loop"
+        3,
+        "the real run loop saves the call checkpoint, the result checkpoint, and the turn boundary"
     );
 
     drop(action_tx);
@@ -982,12 +1021,13 @@ fn delete_current_does_not_pre_flush() {
     );
 }
 
-// ─── Test 15: save_conversation persists all pending rows ───────────────────────
+// ─── Test 15: save_conversation persists the full snapshot ─────────────────────
 
-/// Explicit save (e.g., /save command) persists all pending rows in the
-/// current turn, not just the most recent event.
+/// Explicit save (e.g. `/save`) writes one more full snapshot on top of the
+/// orchestrator tool checkpoints. The checkpoints do not make the explicit
+/// save incremental: after it every row is durable.
 #[test]
-fn explicit_save_persists_all_pending_rows() {
+fn explicit_save_persists_all_rows_after_tool_checkpoints() {
     let storage = CountingStorage::new();
     let sm = StateManager::new_arc_with_storage(storage.clone());
 
@@ -1018,14 +1058,19 @@ fn explicit_save_persists_all_pending_rows() {
         "Result".to_string(),
         None,
     );
-    assert_eq!(storage.save_count(), 0, "events must save zero times");
+    // The orchestrator tool call and result each checkpoint.
+    assert_eq!(
+        storage.save_count(),
+        2,
+        "the tool call and its result must each checkpoint"
+    );
 
-    // Explicit save: persists everything.
+    // Explicit save: one more full snapshot.
     sm.save_conversation().expect("save conversation");
     assert_eq!(
         storage.save_count(),
-        1,
-        "explicit save must save exactly once"
+        3,
+        "explicit save must write exactly one additional snapshot"
     );
 
     // Verify all rows are persisted.
@@ -1038,7 +1083,7 @@ fn explicit_save_persists_all_pending_rows() {
     assert_eq!(
         conv.messages.len(),
         4,
-        "explicit save must persist all pending rows"
+        "the explicit save must persist every row, not just the latest event"
     );
 }
 

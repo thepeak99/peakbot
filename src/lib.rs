@@ -9632,9 +9632,10 @@ headers:
 
             // The real result is persisted (survives reload). The row is
             // written through the async event pump, so it can land after the
-            // turn-boundary flush; late rows persist at the next boundary —
-            // simulated here with the same primitive (/save) the user or the
-            // next turn would trigger.
+            // turn-boundary flush; an orchestrator result checkpoints itself
+            // at append, non-orchestrator rows wait for the next boundary —
+            // the explicit /save mirrors a boundary the user or next turn
+            // would trigger anyway.
             rig.sm.save_conversation().expect("save conversation");
             let id = rig
                 .sm
