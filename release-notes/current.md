@@ -19,6 +19,10 @@ This file is the working draft for the next release. When a version is tagged, t
 - **Knowledge base.** The repo now carries a source-verified `kb/` — a self-contained agent knowledge base covering architecture, runtime, configuration, providers, tools, delegation, state, frontends, cloud/relay, remote profiles, security, desktop, mobile, build, testing, release, operations and contributor workflow. Start at `kb/agents.md`; `kb/project/open-issues.md` lists current unknowns. Documentation only — no product behaviour changed.
 - Contributor guidance: `agents.md` now documents using `doc_search` to navigate the codebase by concept before falling back to broad manual searching, following hits with a targeted `file_read` because the source is authoritative, re-running `doc_index` on changed files or directories after editing indexed source, and skipping dependencies, generated files and build artifacts. The semantic index (`.peakbot/vectors.db`) stays local and git-ignored — it is never committed.
 
+### UI
+
+- **Session panel:** on a phone, the Context row now shows the actual token count next to the label (e.g. `92.1k / 200.0k`) beside the existing percentage and progress bar.
+
 ### Fixes
 
 - Desktop (AppImage): children spawned by the desktop app now receive a sanitized environment that removes AppImage-specific variables, preserving normal host tools like git, podman, and Python. The web session token is now removed from the environment of all desktop children, including version checks, service commands, and process-inspection calls — uniform hygiene that eliminates accidental token exposure.
