@@ -78,6 +78,7 @@ export function StatsPanel({
           <div className="flex flex-col gap-2 px-0.5 py-[7px] text-sm text-zinc-400">
             <span className="flex items-center justify-between">
               Context
+              <span className="font-mono text-[12.5px] font-medium text-zinc-500">{fmtTokens(context.currentUsage)} / {fmtTokens(context.windowSize)}</span>
               <em className="font-mono text-xs font-semibold not-italic text-zinc-300">{Math.round(pct)}%</em>
             </span>
             <div className="h-1.5 overflow-hidden rounded-[3px] bg-zinc-800">

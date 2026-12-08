@@ -280,6 +280,14 @@ describe("StatsPanel — phone (phone: true)", () => {
       expect(el.textContent, "the 2-decimal cost").toContain("$0.42");
       expect(el.textContent, "the combined tokens line").toContain("18.4k in · 4.0k out");
       expect(el.textContent, "the context percentage").toContain("46%");
+      const contextRow = [...el.querySelectorAll("span")].find((s) => {
+        const t = s.textContent ?? "";
+        return t.includes("Context") && t.includes("46%");
+      });
+      expect(
+        contextRow?.textContent,
+        "the Context row carries the compact token pair inline",
+      ).toContain("4.6k / 10.0k");
       expect(el.textContent, "no calls row").not.toContain("calls");
       expect(el.textContent, "no model row").not.toContain("sonnet");
       expect(el.textContent, "no peakbot row").not.toContain("peakbot");
