@@ -831,7 +831,8 @@ release-publish-github:
 ## release-publish-play: Publish the signed AAB to the Google Play internal
 ##              track. Uses scripts/play-publish.sh with a service-account
 ##              JWT (openssl RS256). Requires TAG + PLAY_SERVICE_ACCOUNT_JSON
-##              (Gitea secret); PLAY_RELEASE_STATUS (Gitea variable, default
+##              (Gitea secret); TAG doubles as the Play release name.
+##              PLAY_RELEASE_STATUS (Gitea variable, default
 ##              'draft') controls the track status. Idempotent: re-running
 ##              with the same versionCode skips the upload. The AAB must
 ##              already be built (make mobile-android ANDROID_FORMAT=aab).
@@ -856,7 +857,7 @@ release-publish-play:
 	vc=$$(sh scripts/play-version-code.sh "$$v"); \
 	echo "📱 Publishing $$aab to Google Play internal (versionCode $$vc)..."; \
 	PLAY_SERVICE_ACCOUNT_JSON="$$PLAY_SERVICE_ACCOUNT_JSON" PLAY_RELEASE_STATUS="$${PLAY_RELEASE_STATUS:-draft}" \
-	  sh scripts/play-publish.sh "$(PLAY_PACKAGE)" "$$aab" "$$vc"
+	  sh scripts/play-publish.sh "$(PLAY_PACKAGE)" "$$aab" "$$vc" "$$v"
 
 ## help: Show this help
 help:

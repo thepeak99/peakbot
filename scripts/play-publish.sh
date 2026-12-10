@@ -1,7 +1,7 @@
 #!/bin/sh
 # Publish an AAB to the Google Play INTERNAL track via the Play Developer API.
 #
-# Usage: play-publish.sh <package> <aab-path> <versionCode>
+# Usage: play-publish.sh <package> <aab-path> <versionCode> <release-name>
 # Env:   PLAY_SERVICE_ACCOUNT_JSON  service-account key JSON content (required)
 #        PLAY_RELEASE_STATUS        draft (default) | completed
 # Exit:  0 published, or versionCode already on Play and the track updated
@@ -21,12 +21,15 @@ UPLOAD_API="https://androidpublisher.googleapis.com/upload/androidpublisher/v3"
 die2() { echo "❌ $1"; exit 2; }
 
 # ── Preconditions (no network) ──────────────────────────────────────────────
-[ $# -eq 3 ] || die2 "usage: play-publish.sh <package> <aab-path> <versionCode>"
+[ $# -eq 4 ] || die2 "usage: play-publish.sh <package> <aab-path> <versionCode> <release-name>"
 pkg=$1
 aab=$2
 vc=$3
+name=$4
 
 [ -f "$aab" ] && [ -r "$aab" ] || die2 "AAB not found or unreadable: $aab"
+
+[ -n "$name" ] || die2 "release-name must not be empty"
 
 case "$vc" in
   ''|*[!0-9]*|0*) die2 "versionCode must be a positive integer, got '$vc'" ;;
@@ -125,7 +128,8 @@ else
 fi
 
 # ── 5. point the internal track at it ───────────────────────────────────────
-printf '{"track":"internal","releases":[{"versionCodes":["%s"],"status":"%s"}]}' "$vc" "$status" \
+jq -nc --arg name "$name" --arg vc "$vc" --arg status "$status" \
+  '{track:"internal",releases:[{name:$name,versionCodes:[$vc],status:$status}]}' \
   > "$tmp/track.json"
 call tracks.update "$tmp/track-resp.json" -X PUT -H @"$tmp/auth.hdr" \
   -H 'Content-Type: application/json' -d @"$tmp/track.json" \
@@ -135,4 +139,4 @@ call tracks.update "$tmp/track-resp.json" -X PUT -H @"$tmp/auth.hdr" \
 call edits.commit "$tmp/commit.json" -X POST -H @"$tmp/auth.hdr" "$API/applications/$pkg/edits/$edit:commit"
 [ -n "$(jq -r '.id // empty' "$tmp/commit.json")" ] || { echo "❌ edits.commit: response has no id"; exit 1; }
 
-echo "✅ Play internal: versionCode $vc ($status)"
+echo "✅ Play internal: '$name' versionCode $vc ($status)"
