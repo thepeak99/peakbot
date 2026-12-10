@@ -1957,7 +1957,7 @@ else
 fi
 
 
-# ── Play release stage contract (T76–T85) ──────────────────────────────────
+# ── Play release stage contract (T76–T87) ──────────────────────────────────
 # Tests for: scripts/play-version-code.sh, scripts/play-publish.sh,
 # the release-publish-play Makefile target, and the AAB build contract.
 
@@ -2122,7 +2122,9 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$PLAY_KEY_D/k
 PLAY_KEY=$(cat "$PLAY_KEY_D/key.pem")
 PLAY_SA_JSON=$(jq -n --arg key "$PLAY_KEY" --arg email "fake-sa@fake-project.iam.gserviceaccount.com" --arg uri "https://fake-oauth.example.test/oauth2/token" '{"type":"service_account","project_id":"fake-project","private_key_id":"fake-key-id","private_key":$key,"client_email":$email,"client_id":"123456789","auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":$uri}')
 
-# Helper: run play-publish with the fake curl
+# Helper: run play-publish with the fake curl.
+# 4-arg contract: <package> <aab-path> <versionCode> <release-name> — the tag
+# rides VERBATIM as the 4th argument, exactly as the Makefile will pass it.
 run_play_publish() {
     # $1 = logfile, $2 = tag, $3+ = extra env vars
     pp_log=$1; pp_tag=$2; shift 2
@@ -2130,7 +2132,7 @@ run_play_publish() {
     PP_OUT=$( PATH="$PLAY_D/bin:$PATH" CURL_LOG="$pp_log" \
         PLAY_SERVICE_ACCOUNT_JSON="$PLAY_SA_JSON" TMPDIR="$PLAY_D/tmp" \
         env "$@" sh scripts/play-publish.sh sh.shifu.mobile \
-        "$PLAY_D/aab.aab" "$(sh scripts/play-version-code.sh "$pp_tag")" 2>&1 )
+        "$PLAY_D/aab.aab" "$(sh scripts/play-version-code.sh "$pp_tag")" "$pp_tag" 2>&1 )
     PP_RC=$?
 }
 
@@ -2270,7 +2272,7 @@ if [ -f scripts/play-publish.sh ]; then
     rm -f "$PLAY_D/log-t80b"
     PP_OUT=$( PATH="$PLAY_D/bin:$PATH" CURL_LOG="$PLAY_D/log-t80b" \
         PLAY_SERVICE_ACCOUNT_JSON="$PLAY_SA_JSON" TMPDIR="$PLAY_D/tmp" \
-        PLAY_RELEASE_STATUS=live sh scripts/play-publish.sh sh.shifu.mobile "$PLAY_D/aab.aab" 2800099 2>&1 )
+        PLAY_RELEASE_STATUS=live sh scripts/play-publish.sh sh.shifu.mobile "$PLAY_D/aab.aab" 2800099 0.28.0 2>&1 )
     PP_RC=$?
     [ "$PP_RC" -eq 2 ] || fail80 "invalid status: exit $PP_RC (want 2)"
     [ ! -s "$PLAY_D/log-t80b" ] || fail80 "invalid status: curl was called (log not empty)"
@@ -2278,7 +2280,7 @@ if [ -f scripts/play-publish.sh ]; then
     rm -f "$PLAY_D/log-t80c"
     PP_OUT=$( PATH="$PLAY_D/bin:$PATH" CURL_LOG="$PLAY_D/log-t80c" \
         PLAY_SERVICE_ACCOUNT_JSON="$PLAY_SA_JSON" TMPDIR="$PLAY_D/tmp" \
-        sh scripts/play-publish.sh sh.shifu.mobile "$PLAY_D/missing.aab" 2800099 2>&1 )
+        sh scripts/play-publish.sh sh.shifu.mobile "$PLAY_D/missing.aab" 2800099 0.28.0 2>&1 )
     PP_RC=$?
     [ "$PP_RC" -eq 2 ] || fail80 "missing AAB: exit $PP_RC (want 2)"
     [ ! -s "$PLAY_D/log-t80c" ] || fail80 "missing AAB: curl was called (log not empty)"
@@ -2286,11 +2288,12 @@ if [ -f scripts/play-publish.sh ]; then
     rm -f "$PLAY_D/log-t80d"
     PP_OUT=$( PATH="$PLAY_D/bin:$PATH" CURL_LOG="$PLAY_D/log-t80d" \
         PLAY_SERVICE_ACCOUNT_JSON="$PLAY_SA_JSON" TMPDIR="$PLAY_D/tmp" \
-        sh scripts/play-publish.sh sh.shifu.mobile "$PLAY_D/aab.aab" abc 2>&1 )
+        sh scripts/play-publish.sh sh.shifu.mobile "$PLAY_D/aab.aab" abc 0.28.0 2>&1 )
     PP_RC=$?
     [ "$PP_RC" -eq 2 ] || fail80 "bad versionCode: exit $PP_RC (want 2)"
     [ ! -s "$PLAY_D/log-t80d" ] || fail80 "bad versionCode: curl was called (log not empty)"
-    # Wrong arg count → exit 2, zero curl calls
+    # Wrong arg count (2 args — deliberately SHORT of the 4-arg contract)
+    # → exit 2, zero curl calls
     rm -f "$PLAY_D/log-t80e"
     PP_OUT=$( PATH="$PLAY_D/bin:$PATH" CURL_LOG="$PLAY_D/log-t80e" \
         PLAY_SERVICE_ACCOUNT_JSON="$PLAY_SA_JSON" TMPDIR="$PLAY_D/tmp" \
@@ -2522,6 +2525,67 @@ if [ "$t86" -eq 1 ]; then
     ok "T86 mobile-android plumbs PERMA_CRYPTO_TOKEN via /run/secrets mount (not BuildKit secret, not argv, not env, not make -n output)"
 else
     bad "T86 mobile-android plumbs PERMA_CRYPTO_TOKEN via /run/secrets mount ($why86)"
+fi
+
+# T87: play-publish 4-arg contract — <package> <aab-path> <versionCode>
+# <release-name>: the track body's name is the TAG VERBATIM (stable and rc),
+# versionCodes stay JSON strings, status is preserved; a missing 4th arg or
+# an empty release name exits 2 BEFORE any curl/network.
+t87=1; why87=""
+fail87() { t87=0; why87="${why87}${why87:+; }$1"; }
+printf 'fake aab content' > "$PLAY_D/aab.aab"
+# (a) Real make path: TAG=0.28.0 → track body name exactly "0.28.0",
+#     versionCodes ["2800099"] as JSON strings, status draft (the default).
+mkdir -p "$PLAY_D/out/mobile"
+printf 'fake aab content' > "$PLAY_D/out/mobile/PeakBot-Mobile-0.28.0-android-arm64.aab"
+rm -f "$PLAY_D/log-t87a" "$PLAY_D/log-t87a.body.tracks"
+PP_OUT=$( cd "$root" && PATH="$PLAY_D/bin:$PATH" CURL_LOG="$PLAY_D/log-t87a" \
+    PLAY_SERVICE_ACCOUNT_JSON="$PLAY_SA_JSON" TMPDIR="$PLAY_D/tmp" \
+    make release-publish-play TAG=0.28.0 OUTPUT_DIR="$PLAY_D/out" 2>&1 )
+PP_RC=$?
+[ "$PP_RC" -eq 0 ] || fail87 "make path: exit $PP_RC (want 0): $(printf '%s' "$PP_OUT" | grep '❌' | head -1)"
+if [ -f "$PLAY_D/log-t87a.body.tracks" ]; then
+    grep -qF '"name":"0.28.0"' "$PLAY_D/log-t87a.body.tracks" \
+        || fail87 "make path: track body name is not exactly 0.28.0"
+    grep -qF '"versionCodes":["2800099"]' "$PLAY_D/log-t87a.body.tracks" \
+        || fail87 "make path: track body versionCodes are not [\"2800099\"] JSON strings"
+    grep -qF '"status":"draft"' "$PLAY_D/log-t87a.body.tracks" \
+        || fail87 "make path: track body status is not draft"
+else
+    fail87 "make path: track body file not captured"
+fi
+# (b) RC tag rides VERBATIM: name exactly "0.28.1-rc.2" + status completed.
+run_play_publish "$PLAY_D/log-t87b" 0.28.1-rc.2 PLAY_RELEASE_STATUS=completed PLAY_STUB_UPLOAD_VC=2800102
+[ "$PP_RC" -eq 0 ] || fail87 "rc: exit $PP_RC (want 0): $(printf '%s' "$PP_OUT" | grep '❌' | head -1)"
+if [ -f "$PLAY_D/log-t87b.body.tracks" ]; then
+    grep -qF '"name":"0.28.1-rc.2"' "$PLAY_D/log-t87b.body.tracks" \
+        || fail87 "rc: track body name is not exactly 0.28.1-rc.2"
+    grep -qF '"versionCodes":["2800102"]' "$PLAY_D/log-t87b.body.tracks" \
+        || fail87 "rc: track body versionCodes are not [\"2800102\"] JSON strings"
+    grep -qF '"status":"completed"' "$PLAY_D/log-t87b.body.tracks" \
+        || fail87 "rc: track body status is not completed"
+else
+    fail87 "rc: track body file not captured"
+fi
+# (c) Missing 4th arg / empty release name → exit 2, zero curl calls.
+rm -f "$PLAY_D/log-t87c"
+PP_OUT=$( PATH="$PLAY_D/bin:$PATH" CURL_LOG="$PLAY_D/log-t87c" \
+    PLAY_SERVICE_ACCOUNT_JSON="$PLAY_SA_JSON" TMPDIR="$PLAY_D/tmp" \
+    sh scripts/play-publish.sh sh.shifu.mobile "$PLAY_D/aab.aab" 2800099 2>&1 )
+PP_RC=$?
+[ "$PP_RC" -eq 2 ] || fail87 "3 args: exit $PP_RC (want 2)"
+[ ! -s "$PLAY_D/log-t87c" ] || fail87 "3 args: curl was called (log not empty)"
+rm -f "$PLAY_D/log-t87d"
+PP_OUT=$( PATH="$PLAY_D/bin:$PATH" CURL_LOG="$PLAY_D/log-t87d" \
+    PLAY_SERVICE_ACCOUNT_JSON="$PLAY_SA_JSON" TMPDIR="$PLAY_D/tmp" \
+    sh scripts/play-publish.sh sh.shifu.mobile "$PLAY_D/aab.aab" 2800099 "" 2>&1 )
+PP_RC=$?
+[ "$PP_RC" -eq 2 ] || fail87 "empty release name: exit $PP_RC (want 2)"
+[ ! -s "$PLAY_D/log-t87d" ] || fail87 "empty release name: curl was called (log not empty)"
+if [ "$t87" -eq 1 ]; then
+    ok "T87 play-publish: 4-arg contract (track name == TAG verbatim stable+rc, versionCodes JSON strings, status kept; 3-arg/empty-name exit 2 pre-network)"
+else
+    bad "T87 play-publish: 4-arg contract ($why87)"
 fi
 # ── Summary ────────────────────────────────────────────────────────────────
 
