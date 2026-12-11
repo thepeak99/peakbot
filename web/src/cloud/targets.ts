@@ -10,7 +10,7 @@ import { useCloudDevices } from "./useCloud";
 
 export type CloudTargets =
   | { status: "loading" }
-  | { status: "ready"; rows: WireProfileInfo[] };
+  | { status: "ready"; rows: WireProfileInfo[]; unreachable: boolean };
 
 /** The fields `toCloudRows` reads; full `Device`s satisfy it. */
 type Peer = Pick<Device, "id" | "slug" | "self" | "online">;
@@ -68,6 +68,9 @@ export function useCloudTargets(): CloudTargets {
   const devices = useCloudDevices();
   const [rows, setRows] = useState<WireProfileInfo[]>(NO_ROWS);
   const [loading, setLoading] = useState(true);
+  // True iff EVERY eligible peer's fetch failed (the outage): the picker
+  // settles ready-but-empty instead of spinning forever.
+  const [unreachable, setUnreachable] = useState(false);
 
   // Content key of eligible peers
   const peersKey = JSON.stringify(
@@ -96,6 +99,10 @@ export function useCloudTargets(): CloudTargets {
     const commit = () => {
       if (!active || ctrl.signal.aborted) return;
       setLoading(false);
+      // EVERY-peer failure is the outage: settle ready-but-empty, flagged
+      // unreachable. A partial failure keeps the successful rows and is
+      // NOT unreachable.
+      setUnreachable(failedPeers.current.size === peers.length);
       setRows((prev) => {
         const next = toCloudRows(peers, profilesRef.current);
         return sameRows(prev, next) ? prev : next;
@@ -119,6 +126,9 @@ export function useCloudTargets(): CloudTargets {
         }, delay);
         timers.current.set(p.id, t);
         backoffs.current.set(p.id, Math.min(delay * 2, 30000));
+        // A settled failure counts toward the settle too: an every-peer
+        // outage must leave `loading`, never spin forever.
+        commit();
         return;
       }
       commit();
@@ -126,6 +136,7 @@ export function useCloudTargets(): CloudTargets {
 
     if (peers.length === 0) {
       setLoading(false);
+      setUnreachable(false);
       setRows(NO_ROWS);
       return;
     }
@@ -155,7 +166,7 @@ export function useCloudTargets(): CloudTargets {
   }, [peersKey]);
 
   return useMemo<CloudTargets>(
-    () => (loading ? { status: "loading" } : { status: "ready", rows }),
-    [loading, rows],
+    () => (loading ? { status: "loading" } : { status: "ready", rows, unreachable }),
+    [loading, rows, unreachable],
   );
 }

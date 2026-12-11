@@ -15,6 +15,11 @@
 // silence; resume signals (tab visible, bfcache restore, network back,
 // mobile `peakbot-resume`) restart it at once when it is not provably
 // healthy. A server that never beats never arms the watchdog.
+//
+// Connection health: `connected` is the ATTACH, not the open — a remote can
+// accept a socket and still fail it. The retry ladder grows per failed
+// cycle (open/error/close without `attached`); only an attach that survives
+// `HEALTHY_DWELL_MS` resets it, so a flapping remote never storms.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { WATCHDOG_TICK_MS, heard, shouldReconnect } from "./liveness";
@@ -43,6 +48,9 @@ import type {
 } from "./state";
 
 export interface AgentConnection {
+  /** True iff the CURRENT socket received `attached` and has not closed —
+   * an open handshake alone is NOT connected (a failing remote accepts,
+   * answers an error, and closes without ever attaching). */
   connected: boolean;
   /** True only while the bound (non-null) convo has NO live content yet and
    * the load failed: an error frame or an unintentional socket close. Cleared
@@ -101,6 +109,9 @@ export interface AgentConnection {
     agent?: string,
     firstFrame?: { type: string; [key: string]: unknown },
   ) => void;
+  /** Force ONE immediate reconnect now, superseding any pending backoff
+   * retry and resetting the ladder to its base delay. */
+  reconnect: () => void;
 }
 
 function wsUrl(): string {
@@ -122,6 +133,15 @@ const CACHE_BOOT_TIMEOUT_MS = 250;
 function convoFromUrl(): string | null {
   return new URLSearchParams(window.location.search).get("convo");
 }
+
+/** Reconnect ladder: the first delay doubles per failed cycle up to the cap.
+ * Only a healthy attach or an explicit restart resets it — never an open. */
+const BASE_RECONNECT_MS = 500;
+const MAX_RECONNECT_MS = 8000;
+/** An attach that stays open this long counts as HEALTHY: it resets the
+ * ladder and clears the error. An attach dying sooner keeps the ladder
+ * growing — a flapping remote must not reset on every cycle. */
+const HEALTHY_DWELL_MS = 2000;
 
 /** The stable cache origin for a profile route: direct remote → the origin
  * URL, cloud → `cloud://<DeviceID>` (never the renameable slug). The list
@@ -216,7 +236,11 @@ export function useAgent(): AgentConnection {
 
   const wsRef = useRef<WebSocket | null>(null);
   const restartRef = useRef<() => void>(() => {});
-  const backoffRef = useRef(500); // ms, capped below
+  const backoffRef = useRef(BASE_RECONNECT_MS); // ms, capped at MAX_RECONNECT_MS
+  // The healthy-dwell timer armed by `attached`: only an attach that SURVIVES
+  // HEALTHY_DWELL_MS resets the ladder + clears the error. Guarded by socket
+  // identity so a replaced socket's timer can never mutate its state.
+  const dwellTimerRef = useRef<number | undefined>(undefined);
   // Per-socket liveness clock (liveness.ts): null until this socket's first
   // `heartbeat`, so a server that never beats never trips the watchdog.
   const lastHeardRef = useRef<number | null>(null);
@@ -421,9 +445,9 @@ export function useAgent(): AgentConnection {
       lastHeardRef.current = null;
 
       ws.onopen = () => {
-        setConnected(true);
-        setError(null);
-        backoffRef.current = 500;
+        // An open is NOT a connection: only `attached` marks the socket
+        // connected, and neither the error nor the ladder resets here — a
+        // failing remote that accepts and closes must keep the ladder growing.
         const sendAttach = () => {
           if (wsRef.current !== ws || ws.readyState !== 1) return;
           // First frame binds this socket to a session (or reconnects to it).
@@ -516,6 +540,19 @@ export function useAgent(): AgentConnection {
           case "ready":
             break;
           case "attached":
+            // THE connection seam: this socket is provably bound to its
+            // session. `connected` follows the attach, never the open.
+            setConnected(true);
+            // Arm the healthy dwell: if THIS socket is still current and open
+            // after HEALTHY_DWELL_MS, the pipe is healthy — reset the ladder
+            // and clear the error. An attach dying sooner keeps the ladder
+            // growing (a flapping remote must not reset on every cycle).
+            window.clearTimeout(dwellTimerRef.current);
+            dwellTimerRef.current = window.setTimeout(() => {
+              if (wsRef.current !== ws || ws.readyState !== 1) return;
+              backoffRef.current = BASE_RECONNECT_MS;
+              setError(null);
+            }, HEALTHY_DWELL_MS);
             // A reply with a different id (fresh-fallback, a null attach's
             // mint) means nothing we hold describes it: a rebind.
             if (msg.convo === convoRef.current) bindConvo(msg.convo);
@@ -817,9 +854,10 @@ export function useAgent(): AgentConnection {
     };
 
     const scheduleReconnect = () => {
-      // Reconnect with capped exponential backoff.
+      // Reconnect with capped exponential backoff. The ladder resets only on
+      // a healthy attach or an explicit restart — never on an open.
       const delay = backoffRef.current;
-      backoffRef.current = Math.min(delay * 2, 8000);
+      backoffRef.current = Math.min(delay * 2, MAX_RECONNECT_MS);
       reconnectTimerRef.current = window.setTimeout(connect, delay);
     };
 
@@ -828,6 +866,8 @@ export function useAgent(): AgentConnection {
       // No timer may outlive the socket/component (the liveness invariant).
       window.clearTimeout(bootTimerRef.current);
       bootTimerRef.current = undefined;
+      window.clearTimeout(dwellTimerRef.current);
+      dwellTimerRef.current = undefined;
       const ws = wsRef.current;
       if (ws) {
         // Detach before close: the queued close event must not reach a
@@ -843,7 +883,7 @@ export function useAgent(): AgentConnection {
     };
 
     const restart = () => {
-      backoffRef.current = 500;
+      backoffRef.current = BASE_RECONNECT_MS;
       drop();
       connect();
     };
@@ -942,6 +982,12 @@ export function useAgent(): AgentConnection {
     [rebind],
   );
 
+  // One immediate attempt now, superseding any pending backoff retry and
+  // resetting the ladder — the same `restart` the resume kicks use.
+  const reconnect = useCallback(() => {
+    restartRef.current();
+  }, []);
+
   return {
     connected,
     loadError,
@@ -959,5 +1005,6 @@ export function useAgent(): AgentConnection {
     send,
     convo,
     switchConvo,
+    reconnect,
   };
 }

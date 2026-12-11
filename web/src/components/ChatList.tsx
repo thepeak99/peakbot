@@ -42,6 +42,9 @@ export interface ChatListProps {
   onNew(profile: string | null): void;
   /** The gear renders only when given (same rule as the TopBar). */
   onOpenSettings?: () => void;
+  /** The offline single-machine status offers Retry only when given — wired
+   * to useAgent's `reconnect` (one click → one immediate attempt). */
+  onRetry?: () => void;
   /** The last `conversations_list`'s machine statuses (`agent.machines`). */
   machineStatus: WireMachineStatus[];
   /** Paired cloud devices (slug → display name): a cloud catalog row's
@@ -80,6 +83,7 @@ export function ChatList({
   onOpen,
   onNew,
   onOpenSettings,
+  onRetry,
   machineStatus,
   cloudDevices = NO_CLOUD_DEVICES,
   ref,
@@ -292,7 +296,10 @@ export function ChatList({
             />
           ))}
         </div>
-        {error && (
+        {/* The red banner is suppressed while ONE offline machine is selected:
+            the inline offline status below IS the error display — stacking
+            both was the outage storm's duplicate copy. All-machines keeps it. */}
+        {error && !offline && (
           <div
             data-testid="chats-error"
             role="alert"
@@ -323,7 +330,22 @@ export function ChatList({
               ? `No chats match “${query.trim()}”`
               : selectedMachine
                 ? offline
-                  ? `${selectedMachine.name} is offline`
+                  ? (
+                      <>
+                        {selectedMachine.name} is offline
+                        {onRetry && (
+                          <span className="mt-3 block">
+                            <button
+                              type="button"
+                              onClick={onRetry}
+                              className="cursor-pointer rounded-full border border-zinc-700 px-4 py-1.5 text-[13px] font-medium text-zinc-300 transition-colors hover:border-zinc-600"
+                            >
+                              Retry
+                            </button>
+                          </span>
+                        )}
+                      </>
+                    )
                   : `No chats on ${selectedMachine.name} yet`
                 : "No chats yet"}
           </div>

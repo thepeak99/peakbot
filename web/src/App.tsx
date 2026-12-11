@@ -15,7 +15,7 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { CloudRoot } from "./cloud/CloudRoot";
 import { CLOUD_SETTINGS_EVENT } from "./cloud/openCloud";
 import { useCloudTargets } from "./cloud/targets";
-import { useCloudDevices } from "./cloud/useCloud";
+import { useCloud, useCloudDevices } from "./cloud/useCloud";
 import { useCacheRetention } from "./useCacheRetention";
 import { NoMachines } from "./cloud/NoMachines";
 import { BashPanel } from "./components/BashPanel";
@@ -183,6 +183,9 @@ export function App({ initialTabs = null }: { initialTabs?: TabsState | null }) 
   // Agents panel renders. `view` scopes the transcript, todos, files and
   // stats to one lane via the message `source`.
   const cloudDevices = useCloudDevices();
+  // The cloud snapshot the picker's outage copy reads (the ONE store — no
+  // second state source).
+  const cloud = useCloud();
   // Shared conversation cache retention: subscribe to the cloud roster and
   // purge only on explicit removal / self logout / self revoke. Never on a
   // transient state. Direct-remote origins are purged explicitly, not here.
@@ -445,7 +448,13 @@ export function App({ initialTabs = null }: { initialTabs?: TabsState | null }) 
   // Each overlay stays mounted (inert) through its WAAPI exit and unmounts
   // once its state is `gone`.
   const chatListRef = useRef<HTMLElement>(null);
-  const chatListSlide = useScreenSlide(chats?.screen === "chats", chatListRef, "left");
+  // Cloud-only boot with NO bound conversation: the picker IS the screen —
+  // the Chats overlay must not cover it, even from the land-on-Chats marker
+  // (the marker exists for the post-login restart; with zero local profiles
+  // there is no conversation to leave yet).
+  const chatListShown =
+    chats?.screen === "chats" && !(noLocal && agent.convo === null);
+  const chatListSlide = useScreenSlide(chatListShown, chatListRef, "left");
   const settingsRef = useRef<HTMLDivElement>(null);
   const settingsSlide = useScreenSlide(
     settingsView.open && settingsEnabled,
@@ -582,7 +591,10 @@ export function App({ initialTabs = null }: { initialTabs?: TabsState | null }) 
 
       <div className="flex min-h-0 flex-1">
         {noLocal && cloudTargets.status === "ready" && cloudTargets.rows.length === 0 ? (
-          <NoMachines />
+          <NoMachines
+            cloudState={cloud.snapshot?.state ?? null}
+            unreachable={cloudTargets.unreachable}
+          />
         ) : (
           <DropOverlay onAdd={(f) => activeSlot.current?.add(f)}>
           {/* The scope banner is a static bar above the transcript: the
@@ -739,6 +751,7 @@ export function App({ initialTabs = null }: { initialTabs?: TabsState | null }) 
           onOpen={chats.open}
           onNew={chats.newChat}
           onOpenSettings={settingsEnabled ? settingsView.toggle : undefined}
+          onRetry={agent.reconnect}
           machineStatus={agent.machines}
         />
       )}

@@ -135,6 +135,11 @@ export const COPY = {
   // P5 — cloud picker empty state
   empty: {
     noMachines: "No machines yet. Connect one in Settings → Cloud.",
+    // The picker during an outage/connect: a connecting cloud has no devices
+    // YET, and an unreachable settle means the machines exist but none
+    // answered — the no-machines copy would be a lie for both.
+    connecting: "Connecting to your machines…",
+    unavailable: "Your devices are unavailable right now. Try again in a moment.",
   },
 } as const;
 
