@@ -257,14 +257,16 @@ describe("useAgent liveness — watchdog (12)", () => {
     await advance(51_000);
 
     const second = sockets()[1];
-    await run(() => second.open());
+    // `connected` is the ATTACH, not the open: the replacement counts only
+    // once the server answers `attached`.
+    await openAndAttach(second);
 
     expect(sentFrames(second)[0]).toStrictEqual({
       type: "attach",
       convo: "c-777",
       profile: "bonsol-dev",
     });
-    expect(conn!.connected, "connected once the replacement opens").toBe(true);
+    expect(conn!.connected, "connected once the replacement attaches").toBe(true);
   });
 
   it("12: the replacement starts disarmed — a quiet old-style stream is left alone", async () => {
@@ -539,7 +541,9 @@ describe("useAgent liveness — late events (19)", () => {
     await advance(51_000);
     expect(sockets()).toHaveLength(2);
     const second = sockets()[1];
-    await run(() => second.open());
+    // `connected` is the ATTACH, not the open — feed it so the live socket
+    // counts under the new contract.
+    await openAndAttach(second);
     await heartbeat(second);
 
     await run(() => {

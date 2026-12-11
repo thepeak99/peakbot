@@ -59,10 +59,44 @@ export function useMobileChats(
     screenRef.current = screen;
   });
 
+  // ONE 500ms minimum-gap coalescer for every list-refresh trigger. The
+  // burst that matters is the boot storm: mounting straight into the list
+  // (land-on-Chats, post-login restart) while the socket attaches and the
+  // app foregrounds fires every trigger at once. The boot entry ARMS the
+  // window — its send IS the coalesced request and the same-burst signals
+  // are swallowed. A user navigation into the list is deliberate: it sends
+  // at once and arms nothing. The window timer never outlives the component.
+  const listWindowRef = useRef(false);
+  const listTimerRef = useRef<number | undefined>(undefined);
+  const requestList = useCallback(() => {
+    agentRef.current.send({ type: "request_conversations" });
+  }, []);
+  const openWindow = useCallback(() => {
+    listWindowRef.current = true;
+    window.clearTimeout(listTimerRef.current);
+    listTimerRef.current = window.setTimeout(() => {
+      listWindowRef.current = false;
+    }, 500);
+  }, []);
+  const requestListCoalesced = useCallback(() => {
+    if (listWindowRef.current) return;
+    requestList();
+  }, [requestList]);
+  useEffect(() => () => window.clearTimeout(listTimerRef.current), []);
+
   // One refresh per entry into the list, whether by "‹ Chats" or by OS Back.
+  // The mount entry is the boot storm's first trigger: it sends AND arms the
+  // window; every later entry is a deliberate navigation that sends at once.
+  const bootEntryRef = useRef(true);
   useEffect(() => {
-    if (enabled && screen === "chats") agentRef.current.send({ type: "request_conversations" });
-  }, [enabled, screen]);
+    if (!enabled) return;
+    const boot = bootEntryRef.current;
+    bootEntryRef.current = false;
+    if (screen === "chats") {
+      requestList();
+      if (boot) openWindow();
+    }
+  }, [enabled, screen, requestList, openWindow]);
 
   // A bound conversation is the one to resume next boot; a null binding saves
   // nothing so a fresh chat never overwrites the stored last chat. The stored
@@ -93,21 +127,19 @@ export function useMobileChats(
     if (!enabled) return;
     const edge = agent.connected && !wasConnected.current;
     wasConnected.current = agent.connected;
-    if (edge && screenRef.current === "chats") {
-      agentRef.current.send({ type: "request_conversations" });
-    }
-  }, [enabled, agent.connected]);
+    if (edge && screenRef.current === "chats") requestListCoalesced();
+  }, [enabled, agent.connected, requestListCoalesced]);
 
   // A visible list refreshes when the app returns to the foreground.
   useEffect(() => {
     if (!enabled) return;
     const onVisible = () => {
       if (document.hidden || screenRef.current !== "chats") return;
-      agentRef.current.send({ type: "request_conversations" });
+      requestListCoalesced();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [enabled]);
+  }, [enabled, requestListCoalesced]);
 
   // A visible list refreshes when the attached turn ends.
   const wasRunning = useRef(agent.state?.is_running ?? false);
@@ -116,10 +148,8 @@ export function useMobileChats(
     const running = agent.state?.is_running ?? false;
     const ended = wasRunning.current && !running;
     wasRunning.current = running;
-    if (ended && screenRef.current === "chats") {
-      agentRef.current.send({ type: "request_conversations" });
-    }
-  }, [enabled, agent.state]);
+    if (ended && screenRef.current === "chats") requestListCoalesced();
+  }, [enabled, agent.state, requestListCoalesced]);
 
   // Each fresh conversations array is folded against the chat on screen; the
   // mount-time array only sets the baseline and leaves `loaded` false.
@@ -135,10 +165,13 @@ export function useMobileChats(
   }, [enabled, agent.conversations, screen, agent.convo]);
 
   // A stored chat the server refuses to reopen (no state, an error, a bound
-  // convo): tell the user and re-attach to a fresh chat, exactly once.
+  // convo): tell the user and re-attach to a fresh chat, exactly once. The
+  // fallback is LOCAL-only — a remote/cloud route's refusal belongs to the
+  // machine (the outage copy owns the recovery), so it never re-attaches.
   useEffect(() => {
     if (!enabled) return;
     if (agent.state !== null || agent.error === null || agent.convo === null) return;
+    if (profileFromUrl() !== null) return;
     if (refusedRef.current) return;
     refusedRef.current = true;
     // Generic copy in the UI — the raw server error belongs in the console
@@ -154,6 +187,14 @@ export function useMobileChats(
     onNotice("Couldn't reopen your last chat");
     agentRef.current.switchConvo(null, null);
   }, [enabled, agent.state, agent.error, agent.convo, onNotice]);
+
+  // A failed route settles the list's loading state: no conversations array
+  // will ever arrive for a refused/dead route, so without this the spinner
+  // would spin forever (the outage left the list stuck on "Loading chats…").
+  useEffect(() => {
+    if (!enabled) return;
+    if (agent.state === null && agent.error !== null) setLoaded(true);
+  }, [enabled, agent.state, agent.error]);
 
   const showChats = useCallback(() => setScreen("chats"), []);
   useBackDismiss(enabled && screen === "conversation", showChats);

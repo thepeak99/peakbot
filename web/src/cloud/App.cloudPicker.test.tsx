@@ -44,6 +44,7 @@ const mockAgent: AgentConnection = {
   send: vi.fn(),
   convo: null,
   switchConvo: mockSwitchConvo,
+  reconnect: () => {},
 } satisfies AgentConnection;
 
 vi.mock("../useAgent", () => ({ useAgent: () => mockAgent }));
@@ -133,11 +134,13 @@ describe("App — cloud picker over the live cloud store", () => {
     expect(showsNoMachines()).toBe(false);
   });
 
-  it("(b) a non-active snapshot settles on NoMachines without a render loop", async () => {
+  it("(b) a non-active snapshot settles on the picker without a render loop", async () => {
     await mountApp();
     await push(connecting());
 
-    expect(showsNoMachines()).toBe(true);
+    // The connecting cloud settles on the RECONNECTING copy — never the
+    // no-machines lie (the copy matrix is locked by App.cloudUnavailable).
+    expect(container!.textContent).toContain(COPY.empty.connecting);
     expect(profileCalls()).toEqual([]);
     expect(mockSwitchConvo).not.toHaveBeenCalled();
   });

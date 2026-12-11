@@ -31,6 +31,7 @@ const mockState: AgentConnection = {
   send: vi.fn(),
   convo: null,
   switchConvo: mockSwitchConvo,
+  reconnect: () => {},
 } satisfies AgentConnection;
 
 vi.mock("./useAgent", () => ({
