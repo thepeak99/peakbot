@@ -8,7 +8,8 @@
 //   - The cached paint is never overwritten by a live frame.
 //   - A slow cache read from a previous binding cannot overwrite the new live
 //     state or a newly selected conversation.
-//   - Only settled remote/cloud states are saved to the content cache.
+//   - Settled remote/cloud states are saved to the content cache; running
+//     states are checkpoint-saved once every ANCHOR_EVERY (10) new rows.
 //   - Local (profile=null) states are never saved to the content cache.
 //
 // RED before implementation: useAgent's opened-content save/replay logic is
@@ -250,10 +251,10 @@ describe("opened-content cache hit paints quiesced state", () => {
   });
 });
 
-// ─── settled-only saves ────────────────────────────────────────────────
+// ─── save cadence (settled + mid-turn) ─────────────────────────────────
 
-describe("settled-only content cache saves", () => {
-  it("running state is NOT saved to content cache", async () => {
+describe("content cache save cadence", () => {
+  it("running state below the 10-row cadence is NOT saved to content cache", async () => {
     window.history.replaceState(null, "", "/?profile=remote");
     vi.stubGlobal("WebSocket", FakeWebSocket);
     vi.stubGlobal("fetch", vi.fn(() => Promise.resolve({ ok: false, json: () => [] })));
@@ -266,7 +267,8 @@ describe("settled-only content cache saves", () => {
     await feed({ type: "state", state: runningState });
     await flush();
 
-    // Should NOT be cached because it's running
+    // The running fixture carries 0 messages — below ANCHOR_EVERY, so no
+    // mid-turn checkpoint save has fired and nothing is cached yet.
     const hit = await cache!.getOpenedContent("remote", "run-convo");
     expect(hit).toBeNull();
 

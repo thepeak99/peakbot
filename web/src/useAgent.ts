@@ -19,17 +19,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { WATCHDOG_TICK_MS, heard, shouldReconnect } from "./liveness";
 import { createLastSeen } from "./lastSeen";
-import { profileFromUrl, setConvoInUrl } from "./state";
+import { profileFromUrl, resolveProfileRoute, setConvoInUrl } from "./state";
 import {
   ANCHOR_EVERY,
+  anchorDue,
   anchorFor,
   mergeSuffix,
-  shouldSyncAnchor,
   syncAnchorFrame,
 } from "./deltaSync";
 import { getSharedConversationCache, type ConversationCache, type CacheRow } from "./conversationCache";
 import { mergeListing, quiesceAppStateForCache, shouldCacheState } from "./conversationMerge";
 import { store as cloudStore } from "./cloud/store";
+import { diag, errorFields } from "./diag";
 import type {
   Anchor,
   AppState,
@@ -43,6 +44,11 @@ import type {
 
 export interface AgentConnection {
   connected: boolean;
+  /** True only while the bound (non-null) convo has NO live content yet and
+   * the load failed: an error frame or an unintentional socket close. Cleared
+   * by the first live state frame for the binding or by a rebind/switch.
+   * The UI shows the ONE generic copy for it — `LOAD_ERROR_COPY`. */
+  loadError: boolean;
   /** Always describes `convo` (or is null). Live once this socket's first
    *  `state` frame lands; before that, right after a binding move, it is the
    *  conversation's last-seen snapshot with in-flight-turn fields quiesced
@@ -102,6 +108,10 @@ function wsUrl(): string {
   return `${proto}//${window.location.host}/ws`;
 }
 
+/** The ONE user-visible copy for a failed conversation load (C8): generic —
+ * route, cursor and the server's raw message live in the diagnostics logs. */
+export const LOAD_ERROR_COPY = "Couldn't load this conversation";
+
 /** Best-effort cache, bounded: a blocked/hung IndexedDB must never stop the
  * socket from attaching (the server then sends a full frame). */
 const CACHE_BOOT_TIMEOUT_MS = 250;
@@ -138,11 +148,21 @@ export function useAgent(): AgentConnection {
   const [state, setState] = useState<AppState | null>(null);
   // Synchronous mirror so a socket frame/attach never reads a stale render.
   const stateRef = useRef<AppState | null>(null);
-  // Per-socket delta state. `deltaSupported` latches once a frame carries a
-  // numeric `messages_from`; `anchorLen` is the prefix length the server's
-  // current base refers to. A base we cannot prove forces a full re-attach.
-  const deltaSupportedRef = useRef(false);
-  const anchorLenRef = useRef(0);
+  // Generic load-error boolean (C8): the ref is the logic source (frame
+  // handlers read it synchronously), the state drives the visible banner.
+  const [loadError, setLoadErrorState] = useState(false);
+  const loadErrorRef = useRef(false);
+  const setLoadError = useCallback((value: boolean): void => {
+    if (loadErrorRef.current === value) return;
+    loadErrorRef.current = value;
+    setLoadErrorState(value);
+  }, []);
+  // Per-socket delta state. `announcedRef` is the last cursor this client
+  // gave the server (attach `since`, or a `sync_anchor` sent after an
+  // applied frame): the cadence baseline AND the duplicate-announcement
+  // guard (n + epoch — a duplicate full frame never reannounces an
+  // unchanged base). A base we cannot prove forces a full re-attach.
+  const announcedRef = useRef<Anchor | null>(null);
   const forceFullRef = useRef(false);
   // The bounded cold-cache wait; cleared on unmount so no timer survives.
   const bootTimerRef = useRef<number | undefined>(undefined);
@@ -194,43 +214,6 @@ export function useAgent(): AgentConnection {
     };
   }, []);
 
-  // Cold boot: read the persistent snapshot BEFORE the first attach is sent,
-  // so `since` can ride it and no late cache read can clobber a live frame.
-  // The socket itself may open immediately; `onopen` awaits this promise.
-  const bootCacheRef = useRef<Promise<void>>(Promise.resolve());
-  useEffect(() => {
-    const id = convoRef.current;
-    const profile = profileRef.current;
-    let cancelled = false;
-    bootCacheRef.current = (async () => {
-      try {
-        const cache = await getSharedConversationCache();
-        if (cancelled) return;
-        cacheRef.current = cache;
-        if (!id || !profile) return; // local profile=null is never cached
-        const hit = await cache.getOpenedContent(profile, id);
-        const cachedId = (hit?.state as { conversation?: { id?: string } } | undefined)
-          ?.conversation?.id;
-        if (
-          !cancelled &&
-          !liveArrivedRef.current &&
-          convoRef.current === id &&
-          hit &&
-          cachedId === id
-        ) {
-          const cached = quiesceAppStateForCache(hit.state) as unknown as AppState;
-          stateRef.current = cached;
-          setState(cached);
-        }
-      } catch {
-        // Best-effort cache: a failure is a full attach, never a broken socket.
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
   const wsRef = useRef<WebSocket | null>(null);
   const restartRef = useRef<() => void>(() => {});
   const backoffRef = useRef(500); // ms, capped below
@@ -243,7 +226,17 @@ export function useAgent(): AgentConnection {
   // The profile this socket attaches under (the routing key, design §6.4).
   // Seeded from the URL, re-sent verbatim on EVERY reconnect — a retry is
   // also remote (G7). `null` = local; the key is omitted from the frame.
+  // A null route is ADOPTED from a live state frame whose selection the
+  // catalogue marks remote (see the state-frame handler); a known route is
+  // never overwritten.
   const profileRef = useRef<string | null>(profileFromUrl());
+  // Checkpoint bookkeeping (cache cadence): rows counted against the last
+  // saved snapshot, keyed by convo so it never leaks across rebinds or
+  // server-side conversation moves.
+  const savedRowsRef = useRef<{ convo: string | null; rows: number }>({
+    convo: null,
+    rows: 0,
+  });
   // Rides exactly one attach (a switchConvo with an agent), then clears, so
   // reconnects re-send only (convo, profile).
   const attachAgentRef = useRef<string | null>(null);
@@ -265,6 +258,61 @@ export function useAgent(): AgentConnection {
   // Generation token, bumped on each rebind so a slow cache read from a
   // previous binding can be discarded.
   const replayTokenRef = useRef(0);
+  // The ONE cache-load seam (C7): the current binding's opened-content read,
+  // deduped by (route, convo, token) so a reconnect re-awaits the same load
+  // instead of starting a second one. A rebind moves to a new key; the old
+  // load's paint is discarded by the token guard below.
+  const cachedLoadRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+
+  /** Load the bound conversation's persistent snapshot and paint it quiesced.
+   * Called from `onopen` (the ONE call site — cold boot and switch/rebind
+   * attaches both funnel through it) and bounded there by
+   * `CACHE_BOOT_TIMEOUT_MS`: a slow read degrades to a full attach, never a
+   * held socket and never a visible error. The paint guards (token, convo,
+   * live frame) mean a late read can never overwrite live content or another
+   * binding. Read failures log full detail — best-effort, never thrown. */
+  const loadCachedBinding = useCallback((): Promise<void> => {
+    const id = convoRef.current;
+    const route = profileRef.current;
+    if (id === null || route === null) return Promise.resolve(); // local never cached
+    const token = replayTokenRef.current;
+    const key = `${route}\u0000${id}\u0000${token}`;
+    const existing = cachedLoadRef.current;
+    if (existing !== null && existing.key === key) return existing.promise;
+    const promise = (async () => {
+      let cache = cacheRef.current;
+      try {
+        if (cache === null) cache = await getSharedConversationCache();
+        cacheRef.current = cache;
+        const hit = await cache.getOpenedContent(route, id);
+        const cachedId = (hit?.state as { conversation?: { id?: string } } | undefined)
+          ?.conversation?.id;
+        if (!hit) {
+          diag("debug", "cache.miss", { convo: id, route });
+        } else if (cachedId !== id) {
+          diag("debug", "cache.stale_discard", { convo: id, route });
+        } else if (
+          token === replayTokenRef.current &&
+          convoRef.current === id &&
+          !liveArrivedRef.current
+        ) {
+          diag("debug", "cache.hit", { convo: id, route });
+          const cached = quiesceAppStateForCache(hit.state) as unknown as AppState;
+          stateRef.current = cached;
+          setState(cached);
+        } else {
+          // A live frame or a rebind superseded this read while it was in
+          // flight — the cache loses, by design.
+          diag("debug", "cache.stale_discard", { convo: id, route });
+        }
+      } catch (err) {
+        // Best-effort cache: a failure is a full attach, never a broken socket.
+        diag("warn", "cache.read_failed", { ...errorFields(err), convo: id, route });
+      }
+    })();
+    cachedLoadRef.current = { key, promise };
+    return promise;
+  }, []);
 
   // Single place that moves the binding: ref (for reconnects), state (for
   // consumers) and the URL (refresh / bookmark / share). `profile` is only
@@ -284,34 +332,21 @@ export function useAgent(): AgentConnection {
     const recalled = lastSeen.recall(profileRef.current, id);
     stateRef.current = recalled;
     setState(recalled);
-    // The previous socket's error / model alias are not this convo's.
+    // The previous socket's error / model alias / generic load error are not
+    // this convo's. The opened-content read for the new binding is NOT
+    // started here: the fresh socket's `onopen` funnels every binding
+    // (cold boot included) through the one bounded `loadCachedBinding`.
     setError(null);
     setActiveAlias("");
+    setLoadError(false);
     liveArrivedRef.current = false;
-    deltaSupportedRef.current = false;
-    anchorLenRef.current = 0;
+    announcedRef.current = null;
     forceFullRef.current = false;
-    const token = ++replayTokenRef.current;
-
-    // Remote/cloud chat open: asynchronously read persistent opened-content
-    // snapshot, paint quiesced only if no live frame has superseded it.
-    if (id && profileRef.current && cacheRef.current) {
-      const route = profileRef.current;
-      const cache = cacheRef.current;
-      void cache.getOpenedContent(route, id).then((hit) => {
-        if (
-          token === replayTokenRef.current &&
-          convoRef.current === id &&
-          !liveArrivedRef.current &&
-          hit
-        ) {
-          const painted = quiesceAppStateForCache(hit.state) as unknown as AppState;
-          stateRef.current = painted;
-          setState(painted);
-        }
-      });
-    }
-  }, [bindConvo, lastSeen]);
+    savedRowsRef.current = { convo: null, rows: 0 };
+    // Bump the generation so a slow cache read from the PREVIOUS binding is
+    // discarded by `loadCachedBinding`'s token guard.
+    ++replayTokenRef.current;
+  }, [bindConvo, lastSeen, setLoadError]);
 
   // History entries keep the URL they were created with, so a back-traversal
   // can show a conversation we no longer are bound to — re-sync to the binding.
@@ -357,6 +392,27 @@ export function useAgent(): AgentConnection {
     };
   }, []);
 
+  /** The ONE snapshot-save path (design C6): captures {route, convo, origin,
+   * quiesced state} at call time from refs — safe to call from any frame,
+   * from the visibilitychange handler, or from the cadence gate. Null/local
+   * routes are never cached; every cached state is quiesced, so liveness
+   * (running/command/status/pending) can never resurrect from the cache. */
+  const saveSnapshot = useCallback((newState: AppState): void => {
+    const route = profileRef.current;
+    const id = newState.conversation?.id;
+    if (!id || route === null || !cacheRef.current) return;
+    savedRowsRef.current = { convo: id, rows: newState.chat?.messages?.length ?? 0 };
+    const origin =
+      machineByProfileRef.current.get(route) ??
+      stableOriginForRoute(route, newState.catalog);
+    void cacheRef.current.saveOpenedContent(
+      route,
+      id,
+      origin, // stable origin for revocation cleanup
+      quiesceAppStateForCache(newState as unknown as Record<string, unknown>),
+    );
+  }, []);
+
   useEffect(() => {
     const connect = () => {
       const ws = new WebSocket(wsUrl());
@@ -368,8 +424,6 @@ export function useAgent(): AgentConnection {
         setConnected(true);
         setError(null);
         backoffRef.current = 500;
-        // A fresh socket has demonstrated nothing yet.
-        deltaSupportedRef.current = false;
         const sendAttach = () => {
           if (wsRef.current !== ws || ws.readyState !== 1) return;
           // First frame binds this socket to a session (or reconnects to it).
@@ -395,7 +449,7 @@ export function useAgent(): AgentConnection {
           // cache. A forced-full reconnect omits it so the server starts over.
           if (forceFullRef.current) {
             forceFullRef.current = false;
-            anchorLenRef.current = 0;
+            announcedRef.current = null;
           } else {
             const current = stateRef.current;
             const messages = current?.chat?.messages;
@@ -409,21 +463,36 @@ export function useAgent(): AgentConnection {
                 : null;
             if (anchor) {
               attach.since = anchor;
-              anchorLenRef.current = anchor.n;
+              // The server validates this cursor at attach: it IS the
+              // announced base — cadence baseline and duplicate guard.
+              announcedRef.current = anchor;
             } else {
-              anchorLenRef.current = 0;
+              announcedRef.current = null;
             }
           }
+          // Cursor n/epoch or absent — never the raw timestamp (a cursor
+          // timestamp is a byte-exact string, not log material).
+          diag(
+            "info",
+            "delta.attach",
+            attach.since !== undefined
+              ? { convo: convoRef.current, n: attach.since.n, epoch: attach.since.epoch }
+              : { convo: convoRef.current },
+          );
           ws.send(JSON.stringify(attach));
         };
-        // The cold-boot cache read must land before the FIRST attach so
-        // `since` can ride it; later sockets await an already-resolved
-        // promise. Bound the wait: a blocked cache is a full attach, never a
-        // socket that never opens.
-        const cached = bootCacheRef.current;
+        // The ONE bounded cache-load seam (C7): the binding's opened-content
+        // read must land before the attach so `since` can ride it; a slow or
+        // blocked read degrades to a full attach — never a held socket, never
+        // a visible error. Reconnects of the same binding dedupe to the same
+        // (already-resolved) promise inside `loadCachedBinding`.
+        const cached = loadCachedBinding();
         let timer: number | undefined;
         const timeout = new Promise<void>((resolve) => {
-          timer = window.setTimeout(resolve, CACHE_BOOT_TIMEOUT_MS);
+          timer = window.setTimeout(() => {
+            diag("info", "load.slow", { ms: CACHE_BOOT_TIMEOUT_MS });
+            resolve();
+          }, CACHE_BOOT_TIMEOUT_MS);
           bootTimerRef.current = timer;
         });
         void Promise.race([cached, timeout])
@@ -478,28 +547,77 @@ export function useAgent(): AgentConnection {
             const messagesFrom = msg.messages_from as number | undefined;
             let newState: AppState;
             if (typeof messagesFrom === "number") {
-              // The server demonstrated delta support by sending a suffix.
-              deltaSupportedRef.current = true;
               const merged = mergeSuffix(stateRef.current, frame, messagesFrom);
               if (!merged) {
                 // Never paint a bare tail. This socket's base cannot be
                 // proven (missing prefix, epoch change): reconnect without
-                // `since` so the next frame is full.
+                // `since` so the next frame is full. The reason is a
+                // structured log, never a UI string.
+                const prefix = stateRef.current?.chat?.messages;
+                diag("warn", "delta.merge_failed", {
+                  reason:
+                    !Array.isArray(prefix)
+                      ? "no_prefix"
+                      : stateRef.current !== null &&
+                          stateRef.current.history_epoch !== frame.history_epoch
+                        ? "epoch_mismatch"
+                        : messagesFrom > (prefix?.length ?? 0)
+                          ? "from_beyond_prefix"
+                          : "unmergeable",
+                  have: prefix?.length ?? null,
+                  from: messagesFrom,
+                  epoch: stateRef.current?.history_epoch ?? null,
+                  frame_epoch: frame.history_epoch ?? null,
+                });
                 forceFullRef.current = true;
+                announcedRef.current = null;
                 restartRef.current();
                 return;
               }
               newState = merged;
             } else {
-              // Old server, or the server latched full after a lineage break.
-              deltaSupportedRef.current = false;
+              // Rows/bytes/epoch of the wire payload — counts only, never the
+              // message bodies.
+              diag("debug", "delta.full_frame", {
+                rows: frame.chat?.messages?.length ?? 0,
+                bytes: (ev.data as string).length,
+                epoch: frame.history_epoch ?? null,
+              });
               newState = frame;
-              anchorLenRef.current = frame.chat?.messages?.length ?? 0;
             }
             stateRef.current = newState;
-            // A live frame for the current binding supersedes any cached paint.
+            // A live frame for the current binding supersedes any cached
+            // paint — and clears the generic load error (C8): real content
+            // has arrived. The recovery detail lives in the logs only.
             if (newState.conversation?.id === convoRef.current) {
               liveArrivedRef.current = true;
+              if (loadErrorRef.current) {
+                diag("info", "load.recovered", {
+                  convo: convoRef.current,
+                  n: newState.chat?.messages?.length ?? 0,
+                  epoch: newState.history_epoch ?? null,
+                });
+                setLoadError(false);
+                // The pre-content failure's raw text must not reappear once
+                // the generic banner clears — the raw banner only describes
+                // errors that ARRIVE after live content.
+                setError(null);
+              }
+            }
+            // Route adoption (design §6.4 / C3): a null route adopts the
+            // frame's selection when the catalogue marks it remote; a known
+            // route is never overwritten. Adoption feeds EVERYTHING downstream
+            // in this handler — cache writes, lastSeen, the URL, and the next
+            // reconnect's attach (profileRef).
+            const adopted = resolveProfileRoute(
+              profileRef.current,
+              frame.catalog ?? [],
+              frame.selection ?? null,
+            );
+            if (adopted !== null && adopted !== profileRef.current) {
+              diag("info", "route.adopted", { route: adopted, convo: convoRef.current });
+              profileRef.current = adopted;
+              setConvoInUrl(convoRef.current, adopted);
             }
             setState(newState);
             // Cache the live snapshot for a later switch-back (design §4.2).
@@ -510,42 +628,50 @@ export function useAgent(): AgentConnection {
               const id = newState.conversation?.id;
               if (id && id !== convoRef.current) bindConvo(id);
             }
-            // Moving anchor: only after the server proved delta support. A
-            // coalesced frame can overshoot the cadence, so fire on >= too.
-            if (typeof messagesFrom === "number" && deltaSupportedRef.current) {
-              const applied = newState.chat.messages.length - anchorLenRef.current;
-              const due =
-                shouldSyncAnchor(applied, ANCHOR_EVERY, true) ||
-                applied > ANCHOR_EVERY;
-              const epoch = newState.history_epoch;
-              const anchor =
-                due && typeof epoch === "number"
-                  ? anchorFor(newState.chat.messages, epoch)
-                  : null;
-              const ws = wsRef.current;
-              if (anchor && ws && ws.readyState === 1) {
-                ws.send(JSON.stringify(syncAnchorFrame(anchor)));
-                anchorLenRef.current = anchor.n;
-              }
-            }
-            // Save settled remote/cloud states to the content cache.
-            // (Local null profile is not cached; only remote/cloud.)
+            // Moving anchor: derive the cursor from the EXACT applied
+            // snapshot and announce it on THIS socket (additive frame — no
+            // reconnect). An old server whose frame carries no
+            // `history_epoch` paints full but never announces. A coalesced
+            // frame can overshoot the cadence, so `anchorDue` fires on >=.
+            const epoch = newState.history_epoch;
+            const next =
+              typeof epoch === "number"
+                ? anchorFor(newState.chat?.messages ?? [], epoch)
+                : null;
+            const applied =
+              (newState.chat?.messages?.length ?? 0) -
+              (announcedRef.current?.n ?? 0);
+            const ws = wsRef.current;
             if (
-              newState.conversation?.id &&
-              profileRef.current &&
-              cacheRef.current &&
-              shouldCacheState(newState as unknown as Record<string, unknown>)
+              next &&
+              anchorDue(announcedRef.current, next, applied, ANCHOR_EVERY, typeof messagesFrom !== "number") &&
+              ws &&
+              ws.readyState === 1
             ) {
-              const route = profileRef.current;
-              const origin =
-                machineByProfileRef.current.get(route) ??
-                stableOriginForRoute(route, newState.catalog);
-              void cacheRef.current.saveOpenedContent(
-                route,
-                newState.conversation.id,
-                origin, // stable origin for revocation cleanup
-                quiesceAppStateForCache(newState as unknown as Record<string, unknown>),
-              );
+              ws.send(JSON.stringify(syncAnchorFrame(next)));
+              announcedRef.current = next;
+              diag("info", "delta.anchor", {
+                after_full: typeof messagesFrom !== "number",
+                n: next.n,
+                epoch: next.epoch,
+              });
+            }
+            // Checkpoint saves (design C6): settled frames save as before;
+            // mid-turn frames save once every ANCHOR_EVERY newly observed
+            // rows, so a crash never loses a whole turn. Both go through the
+            // one quiescing save path; null/local routes stay uncached.
+            const id = newState.conversation?.id;
+            if (id && profileRef.current && cacheRef.current) {
+              if (shouldCacheState(newState as unknown as Record<string, unknown>)) {
+                saveSnapshot(newState);
+              } else if (newState.is_running) {
+                if (savedRowsRef.current.convo !== id) {
+                  savedRowsRef.current = { convo: id, rows: 0 };
+                }
+                const observed =
+                  (newState.chat?.messages?.length ?? 0) - savedRowsRef.current.rows;
+                if (observed >= ANCHOR_EVERY) saveSnapshot(newState);
+              }
             }
             break;
           }
@@ -641,7 +767,21 @@ export function useAgent(): AgentConnection {
             setRecentDirs(msg.dirs);
             break;
           case "error":
+            // The server's raw message is log material only (it can carry a
+            // route or host); the UI shows the ONE generic copy instead.
+            diag("error", "load.error", {
+              convo: convoRef.current,
+              route: profileRef.current,
+              message: msg.message,
+            });
             setError(msg.message);
+            // Before any live content the failed load IS the conversation's
+            // state: raise the generic banner. A fresh null-convo chat has
+            // nothing to load, and an error AFTER content keeps the existing
+            // raw-error behavior (out of scope for C8).
+            if (convoRef.current !== null && !liveArrivedRef.current) {
+              setLoadError(true);
+            }
             break;
           case "heartbeat":
             break;
@@ -654,9 +794,19 @@ export function useAgent(): AgentConnection {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         // Only unasked closes reach here: every intentional close goes
         // through drop(), which detaches the handlers before closing.
+        // A dead pipe before the first live content IS the load failing —
+        // raise the generic banner (reconnect + live frame clear it).
+        diag("warn", "socket.closed", {
+          code: ev?.code ?? null,
+          hadLive: liveArrivedRef.current,
+          intentional: false,
+        });
+        if (convoRef.current !== null && !liveArrivedRef.current) {
+          setLoadError(true);
+        }
         setConnected(false);
         scheduleReconnect();
       };
@@ -682,6 +832,10 @@ export function useAgent(): AgentConnection {
       if (ws) {
         // Detach before close: the queued close event must not reach a
         // replaced socket's handlers and schedule a duplicate dial.
+        diag("info", "socket.closed", {
+          hadLive: liveArrivedRef.current,
+          intentional: true,
+        });
         ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
         ws.close();
       }
@@ -708,6 +862,12 @@ export function useAgent(): AgentConnection {
 
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") kick();
+      else {
+        // Hidden: checkpoint whatever is on screen NOW, below or above the
+        // cadence — a backgrounded browser must not cost the open turn.
+        const current = stateRef.current;
+        if (current) saveSnapshot(current);
+      }
     };
     const onPageshow = (ev: PageTransitionEvent) => {
       // A bfcache restore: the socket survived neither the navigation nor the cache.
@@ -750,7 +910,7 @@ export function useAgent(): AgentConnection {
       window.clearTimeout(reconnectTimerRef.current);
       drop();
     };
-  }, [bindConvo, rebind, lastSeen]);
+  }, [bindConvo, rebind, lastSeen, saveSnapshot, loadCachedBinding, setLoadError]);
 
   // Re-attach to another conversation: bind the id, then restart at once.
   // Closing the old socket detaches from (but does not kill) its session; the
@@ -784,6 +944,7 @@ export function useAgent(): AgentConnection {
 
   return {
     connected,
+    loadError,
     state,
     models,
     activeAlias,

@@ -39,7 +39,7 @@ import { BgPanel } from "./components/BgPanel";
 import { FilesPanel } from "./components/FilesPanel";
 import { AgentsPanel } from "./components/AgentsPanel";
 import { Settings, useSettingsToggle } from "./settings/Settings";
-import { useAgent } from "./useAgent";
+import { useAgent, LOAD_ERROR_COPY } from "./useAgent";
 import { useBackDismiss } from "./useBackDismiss";
 import { useSessionVerbs } from "./useSessionVerbs";
 import { apiBase } from "./state";
@@ -90,6 +90,7 @@ export function App({ initialTabs = null }: { initialTabs?: TabsState | null }) 
   const agent = useAgent();
   const {
     connected,
+    loadError,
     state,
     models,
     activeAlias,
@@ -558,7 +559,22 @@ export function App({ initialTabs = null }: { initialTabs?: TabsState | null }) 
         />
       )}
 
-      {error && (
+      {/* The generic load-error banner (C8): the ONLY visible copy — route,
+          cursor and the server's raw message live in the diagnostics logs.
+          Hidden while the phone Chats list covers the conversation. While
+          it shows, the raw error banner is suppressed so the internal
+          reason cannot leak through it. */}
+      {loadError && chats?.screen !== "chats" && (
+        <div
+          role="alert"
+          data-testid="conversation-load-error"
+          className="bg-red-950/70 px-4 py-1.5 text-center text-xs text-red-300"
+        >
+          {LOAD_ERROR_COPY}
+        </div>
+      )}
+
+      {error && !loadError && (
         <div className="bg-red-950/70 px-4 py-1.5 text-center text-xs text-red-300">
           {error}
         </div>

@@ -6,8 +6,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isMobile } from "./desktop";
 import { useBackDismiss } from "./useBackDismiss";
 import { foldActivity, NO_ACTIVITY, type Activity } from "./chatList";
+import { diag } from "./diag";
 import { clearLandOnChats, peekLandOnChats, saveLastChat } from "./mobileStorage";
-import { profileFromUrl, type ConversationSummary } from "./state";
+import { profileFromUrl, resolveProfileRoute, type ConversationSummary } from "./state";
 import type { AgentConnection } from "./useAgent";
 
 export type Screen = "chats" | "conversation";
@@ -64,11 +65,27 @@ export function useMobileChats(
   }, [enabled, screen]);
 
   // A bound conversation is the one to resume next boot; a null binding saves
-  // nothing so a fresh chat never overwrites the stored last chat.
+  // nothing so a fresh chat never overwrites the stored last chat. The stored
+  // profile is the RESOLVED route (C4): the URL's when known, else the frame
+  // selection's when the catalogue marks it remote — so the next boot resumes
+  // on the right machine. Re-runs on state changes so a late route adoption
+  // is captured; local/global selections resolve to null (uncached).
+  // Deduped on the saved (convo, profile) pair: every state frame changes
+  // `agent.state` identity, but only a changed value deserves a storage write.
+  const lastChatKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!enabled || agent.convo === null) return;
-    saveLastChat(window.localStorage, { convo: agent.convo, profile: profileFromUrl() });
-  }, [enabled, agent.convo]);
+    const convo = agent.convo;
+    const profile = resolveProfileRoute(
+      profileFromUrl(),
+      agent.state?.catalog ?? [],
+      agent.state?.selection ?? null,
+    );
+    const key = `${convo}\u0000${profile ?? ""}`;
+    if (lastChatKeyRef.current === key) return;
+    lastChatKeyRef.current = key;
+    saveLastChat(window.localStorage, { convo, profile });
+  }, [enabled, agent.convo, agent.state]);
 
   // A connect/reconnect edge refreshes the list only while it is on screen.
   const wasConnected = useRef(agent.connected);
@@ -124,7 +141,17 @@ export function useMobileChats(
     if (agent.state !== null || agent.error === null || agent.convo === null) return;
     if (refusedRef.current) return;
     refusedRef.current = true;
-    onNotice(`Couldn't reopen your last chat — ${agent.error}`);
+    // Generic copy in the UI — the raw server error belongs in the console
+    // (diagnostics), never in the notice. The full original error is logged
+    // with route/convo context; no secrets (a URL can carry the token).
+    diag("error", "chat.resume_refused", {
+      convo: agent.convo,
+      // The refusal fires only with `state === null`, so the URL's profile
+      // (possibly null) is the only route this client can know yet.
+      route: profileFromUrl(),
+      message: agent.error,
+    });
+    onNotice("Couldn't reopen your last chat");
     agentRef.current.switchConvo(null, null);
   }, [enabled, agent.state, agent.error, agent.convo, onNotice]);
 

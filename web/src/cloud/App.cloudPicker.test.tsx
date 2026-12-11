@@ -29,6 +29,7 @@ import {
 const mockSwitchConvo = vi.fn();
 const mockAgent: AgentConnection = {
   connected: false,
+  loadError: false,
   state: null,
   models: [],
   activeAlias: "",

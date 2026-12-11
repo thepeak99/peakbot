@@ -1,16 +1,8 @@
 // @vitest-environment node
 //
 // Stage 3 — shared remote conversation cache: delta sync + moving anchor.
-// Pure-function tests; compile-RED until `./deltaSync` is implemented.
-//
-// Planned interface (the senior must land this module or equivalents):
-//   parseAnchor(raw: unknown) -> Anchor | null         // lenient wire parse
-//   validateAnchor(a: Anchor, epoch, msgs) -> Anchor | null  // 1<=n<=len, exact raw ts at n-1, epoch
-//   anchorFor(msgs, epoch) -> Anchor | null            // cursor for current base
-//   mergeSuffix(cached, frame, messages_from) -> AppState | null
-//   shouldSyncAnchor(applied, every, deltaSupported) -> boolean
-//   syncAnchorFrame(a: Anchor) -> { type:"sync_anchor", since: Anchor }
-//   ANCHOR_EVERY (constant 10)
+// Pure-function tests for the module's wire-parse, validation, merge,
+// anchor and frame builders (`anchorDue` lives in its own file).
 //
 // All message shapes carry only the fields the tests care about; the real
 // AppState has many more. Tests never Date.parse a timestamp — raw strings
@@ -22,7 +14,6 @@ import {
   anchorFor,
   mergeSuffix,
   parseAnchor,
-  shouldSyncAnchor,
   syncAnchorFrame,
   validateAnchor,
 } from "./deltaSync";
@@ -224,30 +215,6 @@ describe("mergeSuffix", () => {
     const frame = cachedState([msg(raw)], 1);
     const merged = mergeSuffix(cached, frame, 1);
     expect((merged!.chat.messages[1] as { timestamp: string }).timestamp).toBe(raw);
-  });
-});
-
-// ─── shouldSyncAnchor (moving-anchor cadence) ───────────────────────────
-
-describe("shouldSyncAnchor", () => {
-  it("fires exactly every `every` newly applied rows", () => {
-    expect(shouldSyncAnchor(9, 10, true)).toBe(false);
-    expect(shouldSyncAnchor(10, 10, true)).toBe(true);
-    expect(shouldSyncAnchor(11, 10, true)).toBe(false);
-    expect(shouldSyncAnchor(20, 10, true)).toBe(true);
-  });
-
-  it("never fires when delta support was not observed", () => {
-    expect(shouldSyncAnchor(10, 10, false)).toBe(false);
-  });
-
-  it("supports an injectable cadence (test constant)", () => {
-    expect(shouldSyncAnchor(2, 3, true)).toBe(false);
-    expect(shouldSyncAnchor(3, 3, true)).toBe(true);
-  });
-
-  it("does not fire at zero", () => {
-    expect(shouldSyncAnchor(0, 10, true)).toBe(false);
   });
 });
 
