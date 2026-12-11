@@ -84,19 +84,33 @@ export function mergeSuffix(
   };
 }
 
-/** Fire on every non-zero multiple of `every` applied rows. */
-export function shouldSyncAnchor(
+/**
+ * Whether the applied snapshot's cursor should be announced with
+ * `sync_anchor` on this socket. Pure by design — the caller owns the
+ * announced/ref state:
+ *   • no `next` cursor → false (nothing provable to announce);
+ *   • identical n + epoch → false (a duplicate full frame never
+ *     reannounces an unchanged base);
+ *   • same n on a NEW epoch → true (lineage moved: re-anchor);
+ *   • full frame → true even below cadence (the client now holds a
+ *     complete provable base);
+ *   • suffix frame → true once `applied >= every` (the 10-row cadence).
+ */
+export function anchorDue(
+  announced: Anchor | null,
+  next: Anchor | null,
   applied: number,
   every: number,
-  deltaSupported: boolean,
+  fullFrame: boolean,
 ): boolean {
-  return (
-    deltaSupported &&
-    every > 0 &&
-    Number.isInteger(applied) &&
-    applied > 0 &&
-    applied % every === 0
-  );
+  if (!next) return false;
+  if (announced) {
+    if (announced.n === next.n && announced.epoch === next.epoch) return false;
+    // Lineage moved: re-anchor regardless of cadence or frame kind.
+    if (announced.epoch !== next.epoch) return true;
+  }
+  if (fullFrame) return true;
+  return every > 0 && Number.isInteger(applied) && applied >= every;
 }
 
 /** The additive inbound frame that moves the socket's base. */

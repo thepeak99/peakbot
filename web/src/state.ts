@@ -489,7 +489,28 @@ export function apiBase(profile: string | null, catalog: readonly CatalogProfile
 }
 
 export function profileFromUrl(): string | null {
-  return new URLSearchParams(window.location.search).get("profile");
+  // `?profile=` (empty) reads as absent, not as a route named "".
+  return new URLSearchParams(window.location.search).get("profile") || null;
+}
+
+/** Resolve this socket's profile route (design §6.4 adoption rule):
+ * a known non-empty route is RETAINED, never overwritten by a selection;
+ * a null route adopts `selection.profile` only when the catalogue marks
+ * that profile `origin: "remote"` — local/global selections stay null and
+ * are intentionally not cached. The relay already rewrites the remote's
+ * `selection.profile` to the local route name (src/ui/web/remote/relay.rs),
+ * so adoption is correct for relays too. Structurally loose on purpose:
+ * wire (`AppState.catalog`/`selection`) and view shapes both feed it. */
+export function resolveProfileRoute(
+  profile: string | null,
+  catalog: readonly { name: string; origin: string }[] | undefined,
+  selection: { profile: string } | null | undefined,
+): string | null {
+  if (profile) return profile; // known = non-null; retained as-is
+  const wanted = selection?.profile;
+  if (!wanted) return null;
+  const remote = catalog?.some((p) => p.name === wanted && p.origin === "remote");
+  return remote ? wanted : null;
 }
 
 /** Write `?convo`/`?profile` into the address bar without a navigation

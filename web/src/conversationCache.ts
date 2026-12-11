@@ -5,6 +5,12 @@
 
 import type { ConversationSummary } from "./state";
 import { makeContentCacheKey } from "./conversationMerge";
+import { createNewestWins } from "./newestWins";
+import { diag, errorFields } from "./diag";
+
+// The coalescing writer is part of this module's public surface (tests and
+// any future writer import it from here, next to the cache it serves).
+export { createNewestWins };
 
 export interface CacheRow extends ConversationSummary {
   machine?: string | null;
@@ -49,6 +55,22 @@ interface ContentRow {
   state: unknown;
   origin: string | null;
   ts: number;
+  /** Serialized size of `state`; written from the next version on. Legacy
+   * rows may lack it — `rowBytes` derives it from the state. */
+  bytes?: number;
+}
+
+/** Serialized size of a stored row; legacy rows (no `bytes`) derive it. */
+function rowBytes(row: ContentRow): number {
+  return typeof row.bytes === "number" ? row.bytes : JSON.stringify(row.state).length;
+}
+
+/** One queued opened-content write (post size-check, pre-transaction). */
+interface SaveRequest {
+  state: unknown;
+  origin: string | null;
+  bytes: number;
+  now: number;
 }
 
 export interface ConversationCache {
@@ -128,8 +150,9 @@ export async function createConversationCache(
       };
       db = await reqPromise(req);
       dbAvailable = true;
-    } catch {
+    } catch (err) {
       dbFailed = true;
+      diag("warn", "cache.open_failed", errorFields(err));
     }
   }
 
@@ -140,8 +163,8 @@ export async function createConversationCache(
       const tx = db.transaction(ORIGIN_LIST_STORE, "readwrite");
       tx.objectStore(ORIGIN_LIST_STORE).put(JSON.stringify(rows), origin);
       await txPromise(tx);
-    } catch {
-      // quota failure, best-effort
+    } catch (err) {
+      diag("warn", "cache.write_failed", { origin, ...errorFields(err) });
     }
   }
 
@@ -154,7 +177,8 @@ export async function createConversationCache(
       const result = await reqPromise(req);
       if (result === undefined) return null;
       return JSON.parse(result);
-    } catch {
+    } catch (err) {
+      diag("warn", "cache.read_failed", { origin, ...errorFields(err) });
       return null;
     }
   }
@@ -237,6 +261,45 @@ export async function createConversationCache(
 
   // ─── per-conversation opened content ──────────────────────────────────
 
+  // One newest-wins write queue per cache key: overlapping saves of the same
+  // key coalesce (the newest snapshot wins), while different keys run
+  // independently. The map stays small — one entry per (route, convo) pair
+  // ever saved in this page's life.
+  const saveQueues = new Map<string, (request: SaveRequest) => Promise<void>>();
+
+  /** The single readwrite transaction: per-entry put + retention. No
+   * clear/re-put, so concurrent writes to different keys all survive. The
+   * just-written row is immune to its own retention pass. */
+  async function writeContent(key: string, request: SaveRequest): Promise<void> {
+    if (!db) return;
+    try {
+      const tx = db.transaction(CONTENT_STORE, "readwrite");
+      const store = tx.objectStore(CONTENT_STORE);
+      store.put({
+        key,
+        state: request.state,
+        origin: request.origin,
+        ts: request.now,
+        bytes: request.bytes,
+      });
+      const rows = ((await reqPromise(store.getAll())) as ContentRow[])
+        .filter((row) => row && typeof row.key === "string")
+        .sort((a, b) => a.ts - b.ts);
+      let count = rows.length;
+      let total = rows.reduce((sum, row) => sum + rowBytes(row), 0);
+      for (const row of rows) {
+        if (count <= effectiveLimits.maxEntries && total <= effectiveLimits.maxTotalBytes) break;
+        if (row.key === key) continue; // the new row never evicts itself
+        store.delete(row.key);
+        count -= 1;
+        total -= rowBytes(row);
+      }
+      await txPromise(tx);
+    } catch (err) {
+      diag("warn", "cache.write_failed", { key, ...errorFields(err) });
+    }
+  }
+
   async function saveOpenedContent(
     profileRoute: string,
     convoId: string,
@@ -251,56 +314,23 @@ export async function createConversationCache(
     const serialized = JSON.stringify(state);
     const byteCount = serialized.length; // approximation
 
-    if (byteCount > effectiveLimits.maxEntryBytes) return;
-
-    const now = options?.now ?? Date.now();
-
-    try {
-      // Read existing entries
-      let allEntries: ContentRow[] = [];
-      {
-        const tx = db.transaction(CONTENT_STORE, "readonly");
-        const req = tx.objectStore(CONTENT_STORE).getAll();
-        allEntries = await new Promise((resolve) => {
-          req.onsuccess = () => resolve(req.result || []);
-        });
-      }
-
-      // Remove existing entry for this key
-      const toKeep = allEntries.filter((e) => e.key !== key);
-
-      // Evict oldest to stay under entry limit
-      toKeep.sort((a, b) => a.ts - b.ts);
-      while (toKeep.length >= effectiveLimits.maxEntries) {
-        toKeep.shift();
-      }
-
-      // Calculate total bytes and evict if over budget
-      let totalBytes = 0;
-      for (const entry of toKeep) {
-        totalBytes += JSON.stringify(entry.state).length;
-      }
-      if (totalBytes + byteCount > effectiveLimits.maxTotalBytes) {
-        while (toKeep.length > 0) {
-          const oldest = toKeep.shift();
-          if (oldest) {
-            totalBytes -= JSON.stringify(oldest.state).length;
-          }
-          if (totalBytes + byteCount <= effectiveLimits.maxTotalBytes) break;
-        }
-      }
-
-      // Write in a new transaction: clear all, then write back only what we keep
-      const tx = db.transaction(CONTENT_STORE, "readwrite");
-      const store = tx.objectStore(CONTENT_STORE);
-      store.clear();
-      for (const entry of toKeep) {
-        store.put(entry);
-      }
-      store.put({ key, state, origin, ts: now });
-    } catch {
-      // quota failure, best-effort
+    if (byteCount > effectiveLimits.maxEntryBytes) {
+      // Oversize skip: bytes + cap in the log, no side effects.
+      diag("info", "cache.write_skipped", {
+        convo: convoId,
+        route: profileRoute,
+        bytes: byteCount,
+        cap: effectiveLimits.maxEntryBytes,
+      });
+      return;
     }
+
+    let queue = saveQueues.get(key);
+    if (!queue) {
+      queue = createNewestWins((request) => writeContent(key, request));
+      saveQueues.set(key, queue);
+    }
+    await queue({ state, origin, bytes: byteCount, now: options?.now ?? Date.now() });
   }
 
   async function getOpenedContent(
@@ -317,7 +347,8 @@ export async function createConversationCache(
       const result = await reqPromise(req);
       if (result === undefined) return null;
       return { state: result.state, origin: result.origin };
-    } catch {
+    } catch (err) {
+      diag("warn", "cache.read_failed", { key, ...errorFields(err) });
       return null;
     }
   }

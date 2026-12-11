@@ -31,7 +31,13 @@ import type { ConversationSummary } from "./state";
 
 interface StubAgent {
   connected: boolean;
-  state: { is_running: boolean } | null;
+  state: {
+    is_running: boolean;
+    /** Wire catalog (route resolution input for the lastChat save). */
+    catalog?: { name: string; origin: string; machine: string | null }[];
+    /** Wire selection (route resolution input for the lastChat save). */
+    selection?: { profile: string; agent: string } | null;
+  } | null;
   models: unknown[];
   activeAlias: string;
   conversations: ConversationSummary[];
@@ -644,7 +650,9 @@ describe("useMobileChats — polling and activity (P1–P13)", () => {
     await renderHook(agent, onNotice);
 
     expect(onNotice).toHaveBeenCalledTimes(1);
-    expect(onNotice).toHaveBeenCalledWith("Couldn't reopen your last chat — remote down");
+    // USER DIAGNOSTICS: the visible notice is GENERIC — the raw server error
+    // belongs in the console, never in the UI.
+    expect(onNotice).toHaveBeenCalledWith("Couldn't reopen your last chat");
     expect(agent.switchConvo).toHaveBeenCalledTimes(1);
     expect(agent.switchConvo).toHaveBeenCalledWith(null, null);
 
@@ -653,6 +661,79 @@ describe("useMobileChats — polling and activity (P1–P13)", () => {
     await rerender(agent, onNotice);
     expect(onNotice).toHaveBeenCalledTimes(1);
     expect(agent.switchConvo).toHaveBeenCalledTimes(1);
+  });
+
+  it("C4: the lastChat save stores the RESOLVED route, not the URL profile", async () => {
+    // No ?profile= in the URL; the frame's selection is a remote profile the
+    // catalog marks `origin: "remote"` — the stored lastChat must carry the
+    // resolved route so the next boot resumes on the right machine.
+    const agent = makeAgent({
+      convo: "c9",
+      state: {
+        is_running: false,
+        catalog: [
+          { name: "remote-one", origin: "remote", machine: "http://remote.example.com" },
+          { name: "home", origin: "global", machine: null },
+        ],
+        selection: { profile: "remote-one", agent: "a" },
+      },
+    });
+    await renderHook(agent, vi.fn());
+
+    const stored = JSON.parse(window.localStorage.getItem(LAST_CHAT_KEY) ?? "null");
+    expect(stored).toEqual({ v: 1, convo: "c9", profile: "remote-one" });
+  });
+
+  it("C4: a global selection leaves the lastChat route null (uncached)", async () => {
+    const agent = makeAgent({
+      convo: "c9",
+      state: {
+        is_running: false,
+        catalog: [{ name: "home", origin: "global", machine: null }],
+        selection: { profile: "home", agent: "a" },
+      },
+    });
+    await renderHook(agent, vi.fn());
+
+    const stored = JSON.parse(window.localStorage.getItem(LAST_CHAT_KEY) ?? "null");
+    expect(stored).toEqual({ v: 1, convo: "c9", profile: null });
+  });
+
+  it("lastChat dedupes identical values; a changed resolved profile still saves", async () => {
+    // jsdom's Storage exposes setItem on the instance behind a proxy that an
+    // object-level spyOn misses — spy on the prototype instead.
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const writes = (): number =>
+      setItem.mock.calls.filter(([key]) => key === LAST_CHAT_KEY).length;
+
+    const agent = makeAgent({ convo: "c-dup", state: { is_running: false } });
+    await renderHook(agent, vi.fn());
+    expect(writes()).toBe(1);
+
+    // Every state frame is a new object identity but the SAME value — no
+    // further storage writes.
+    await rerender({ ...agent, state: { is_running: false } }, vi.fn());
+    await rerender({ ...agent, state: { is_running: false } }, vi.fn());
+    expect(writes()).toBe(1);
+
+    // A late route adoption changes the RESOLVED profile — that value must
+    // still be saved.
+    await rerender(
+      {
+        ...agent,
+        state: {
+          is_running: false,
+          catalog: [{ name: "remote-one", origin: "remote", machine: "http://remote.example.com" }],
+          selection: { profile: "remote-one", agent: "a" },
+        },
+      },
+      vi.fn(),
+    );
+    expect(writes()).toBe(2);
+    const stored = JSON.parse(window.localStorage.getItem(LAST_CHAT_KEY) ?? "null");
+    expect(stored).toEqual({ v: 1, convo: "c-dup", profile: "remote-one" });
+
+    setItem.mockRestore();
   });
 
   it("P6: the fallback is skipped when the convo is null or a state exists", async () => {

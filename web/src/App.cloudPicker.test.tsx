@@ -16,6 +16,7 @@ import type { AppState } from "./state";
 const mockSwitchConvo = vi.fn();
 const mockState: AgentConnection = {
   connected: false,
+  loadError: false,
   state: null,
   models: [],
   activeAlias: "",

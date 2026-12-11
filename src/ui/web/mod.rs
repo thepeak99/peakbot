@@ -59,7 +59,7 @@ use crate::session::SessionDeps;
 use crate::ui::AppState;
 use crate::ui::Ui;
 use crate::ui::app_state::MessageRole;
-use crate::ui::delta::{AttachCursor, slice_from_messages, validate_cursor};
+use crate::ui::delta::{AttachCursor, RejectReason, slice_from_messages, validate_cursor};
 use crate::ui::outbound::{OutboundRx, OutboundTx, outbound_channel};
 use crate::ui::ui_trait::builtin_commands;
 #[cfg(feature = "host")]
@@ -907,90 +907,99 @@ fn project_state_for_client(mut state: AppState) -> AppState {
     state
 }
 
-/// Per-socket delta base. `base` is set only by an attach/rebase whose cursor
-/// validated against the authoritative projected history. `full` latches when
-/// lineage breaks (epoch change, prefix gone, invalid cursor): the rest of the
-/// socket then sends full frames, never a suffix the client cannot attach.
+/// Per-socket delta base: the SINGLE representation is `Option<AttachCursor>`.
+/// `Some` = suffix frames against that cursor; `None` = full frames. There is
+/// no "full forever" latch — a lineage break drops the base, but any later
+/// cursor validated against the live projected history restores suffixes on
+/// the SAME socket.
 #[derive(Clone, Default)]
 pub(crate) struct SocketDelta {
-    inner: Arc<Mutex<DeltaAnchor>>,
-}
-
-#[derive(Default)]
-struct DeltaAnchor {
-    base: Option<AttachCursor>,
-    full: bool,
+    inner: Arc<Mutex<Option<AttachCursor>>>,
 }
 
 impl SocketDelta {
     /// Attach-time construction. A valid cursor is the client's proof that it
     /// holds the prefix and understands `messages_from`; anything else sends
-    /// full frames for this socket.
+    /// full frames until a validated `sync_anchor` rebase restores the base.
     fn at_attach(since: Option<AttachCursor>, sm: &StateManager) -> Self {
-        match since {
-            Some(cursor) if validated_prefix(&cursor, sm).is_some() => Self {
-                inner: Arc::new(Mutex::new(DeltaAnchor {
-                    base: Some(cursor),
-                    full: false,
-                })),
+        let base = match &since {
+            Some(cursor) => match validate_cursor_logged(cursor, sm, "attach") {
+                Ok(_) => Some(cursor.clone()),
+                Err(_) => None,
             },
-            Some(_) => Self::full_forever(),
-            None => Self::default(),
-        }
-    }
-
-    fn full_forever() -> Self {
+            None => None,
+        };
         Self {
-            inner: Arc::new(Mutex::new(DeltaAnchor {
-                base: None,
-                full: true,
-            })),
+            inner: Arc::new(Mutex::new(base)),
         }
     }
 
     /// The prefix length this frame is relative to, or `None` for a full
-    /// frame. Breaks lineage permanently if the anchored prefix no longer
-    /// exists in the snapshot (compaction, clear, replacement).
+    /// frame. An anchored prefix that no longer exists in the snapshot
+    /// (compaction, clear, replacement) invalidates the base — the socket
+    /// goes full until a validated rebase restores it.
     fn suffix_base(&self, state: &AppState) -> Option<usize> {
         let mut anchor = self.inner.lock().unwrap();
-        if anchor.full {
-            return None;
-        }
-        let base = anchor.base.as_ref()?;
+        let base = anchor.as_ref()?;
         if state.history_epoch != base.epoch || base.n > state.chat.messages.len() {
-            anchor.base = None;
-            anchor.full = true;
+            tracing::debug!(
+                n = base.n,
+                epoch = base.epoch,
+                server_epoch = state.history_epoch,
+                rows = state.chat.messages.len(),
+                "delta base invalidated — full frame until a validated rebase"
+            );
+            *anchor = None;
             return None;
         }
         Some(base.n)
     }
 
     /// Move the base after the client applied enough rows. The same cursor
-    /// contract as attach; failure falls back to full for the rest of the
-    /// socket (the client's cached prefix can no longer be trusted).
+    /// contract as attach. A cursorless rebase leaves a healthy base
+    /// unchanged; a rejected rebase clears it (full frames until a later
+    /// valid rebase — there is no permanent latch).
     fn rebase(&self, since: Option<AttachCursor>, sm: &StateManager) {
-        let valid = since
-            .as_ref()
-            .and_then(|cursor| validated_prefix(cursor, sm));
-        let mut anchor = self.inner.lock().unwrap();
-        if anchor.full {
+        let Some(cursor) = since else {
+            tracing::debug!("cursorless rebase: base unchanged");
             return;
-        }
-        match (since, valid) {
-            (Some(cursor), Some(_)) => anchor.base = Some(cursor),
-            _ => {
-                anchor.base = None;
-                anchor.full = true;
-            }
-        }
+        };
+        let base = match validate_cursor_logged(&cursor, sm, "rebase") {
+            Ok(_) => Some(cursor),
+            Err(_) => None,
+        };
+        *self.inner.lock().unwrap() = base;
     }
 }
 
-/// Validate against the live projected rows without cloning the transcript.
-fn validated_prefix(cursor: &AttachCursor, sm: &StateManager) -> Option<usize> {
+/// Validate against the live projected rows without cloning the transcript,
+/// logging the outcome (why + counts only — never bodies or timestamps).
+fn validate_cursor_logged(
+    cursor: &AttachCursor,
+    sm: &StateManager,
+    at: &str,
+) -> Result<usize, RejectReason> {
     let state = sm.state_arc();
     let guard = state.read().unwrap();
-    validate_cursor(cursor, &guard.chat.messages, guard.history_epoch)
+    match validate_cursor(cursor, &guard.chat.messages, guard.history_epoch) {
+        Ok(n) => {
+            tracing::debug!(at, n, epoch = cursor.epoch, "delta cursor accepted");
+            Ok(n)
+        }
+        Err(reason) => {
+            // A rejected cursor is a normal cold miss, not an error.
+            tracing::info!(
+                at,
+                reason = reason.as_str(),
+                n = cursor.n,
+                epoch = cursor.epoch,
+                server_epoch = guard.history_epoch,
+                rows = guard.chat.messages.len(),
+                "delta cursor rejected"
+            );
+            Err(reason)
+        }
+    }
 }
 
 /// Pump `StateManager` snapshots into the connection's coalescing slot
@@ -3291,8 +3300,11 @@ mod tests {
         );
     }
 
+    /// Renamed from `..._for_the_rest_after_a_lineage_break`: the full-frame
+    /// fallback is no longer permanent — R1 proves a validated rebase
+    /// resumes suffixes on the same socket. This pins the break itself.
     #[tokio::test]
-    async fn forward_state_sends_full_for_the_rest_after_a_lineage_break() {
+    async fn forward_state_sends_full_after_a_lineage_break() {
         let sm = seeded_sm();
         let delta = SocketDelta::at_attach(Some(cursor_at(&sm, 3)), &sm);
         sm.clear_chat();
@@ -3300,7 +3312,7 @@ mod tests {
         let (state, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
         assert_eq!(
             messages_from, None,
-            "an epoch/prefix break must latch full for the rest of the socket"
+            "an epoch/prefix break drops the base — full until a validated rebase (R1)"
         );
         assert_eq!(
             state.chat.messages.len(),
@@ -3323,8 +3335,11 @@ mod tests {
         assert!(state.chat.messages.is_empty());
     }
 
+    /// Renamed from `invalid_rebase_latches_full`: a rejected rebase clears
+    /// the base (frames go full), but the clear is not a latch — R3's
+    /// validated rebase still restores suffixes afterwards.
     #[tokio::test]
-    async fn invalid_rebase_latches_full() {
+    async fn invalid_rebase_clears_base() {
         let sm = seeded_sm();
         let delta = SocketDelta::at_attach(Some(cursor_at(&sm, 2)), &sm);
         let mut bad = cursor_at(&sm, 4);
@@ -3355,6 +3370,123 @@ mod tests {
         let (state, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
         assert_eq!(messages_from, None);
         assert_eq!(state.chat.messages.len(), 4);
+    }
+
+    // ─── delta recovery (locked design: no permanent full latch) ────────
+    //
+    // `SocketDelta` carries ONLY `Option<AttachCursor>` — a lineage break
+    // drops the base (frames go full) but a later VALIDATED `sync_anchor`
+    // rebase must be able to restore suffixes on the SAME socket. A
+    // cursorless rebase leaves a healthy base unchanged; a rejected rebase
+    // leaves/clears to full.
+
+    /// R1: attach valid → suffix; `clear_chat` epoch bump + a message → full;
+    /// a validated rebase with the new cursor → suffix again, same socket.
+    #[tokio::test]
+    async fn lineage_break_then_validated_rebase_resumes_suffixes_on_the_same_socket() {
+        let sm = seeded_sm();
+        let delta = SocketDelta::at_attach(Some(cursor_at(&sm, 2)), &sm);
+        let (_, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
+        assert_eq!(
+            messages_from,
+            Some(2),
+            "a validated attach anchor emits suffixes"
+        );
+
+        sm.clear_chat();
+        sm.add_user_message("m1".into());
+        let (state, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
+        assert_eq!(messages_from, None, "the epoch bump must fall back to full");
+        assert_eq!(
+            state.chat.messages.len(),
+            1,
+            "full carries the whole history"
+        );
+
+        delta.rebase(Some(cursor_at(&sm, 1)), &sm);
+        sm.add_user_message("m2".into());
+        let (state, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
+        assert_eq!(
+            messages_from,
+            Some(1),
+            "a validated rebase from full/base-less state must resume suffixes on the SAME socket"
+        );
+        assert_eq!(state.chat.messages.len(), 1);
+        assert_eq!(state.chat.messages[0].content, "m2");
+    }
+
+    /// R2: a rebase whose cursor belongs to a stale epoch (and a prefix that
+    /// is gone) does not restore the delta.
+    #[tokio::test]
+    async fn stale_epoch_rebase_does_not_restore_delta() {
+        let sm = seeded_sm();
+        let stale = cursor_at(&sm, 2); // epoch E0, prefix of 4 rows
+        let delta = SocketDelta::at_attach(Some(stale.clone()), &sm);
+        sm.clear_chat();
+        sm.add_user_message("m1".into()); // epoch E1, 1 row
+        let (_, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
+        assert_eq!(messages_from, None, "lineage break sends full");
+
+        delta.rebase(Some(stale), &sm);
+        let (_, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
+        assert_eq!(
+            messages_from, None,
+            "a stale-epoch rebase must not restore the delta"
+        );
+    }
+
+    /// R3: an invalid attach cursor sends full — and a later VALIDATED rebase
+    /// still restores suffixes on the same socket (no permanent latch).
+    #[tokio::test]
+    async fn invalid_attach_cursor_falls_back_full_then_validated_rebase_restores_suffix() {
+        let sm = seeded_sm();
+        let mut bad = cursor_at(&sm, 3);
+        bad.timestamp.push('0');
+        let delta = SocketDelta::at_attach(Some(bad), &sm);
+        let (state, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
+        assert_eq!(messages_from, None, "an invalid attach cursor sends full");
+        assert_eq!(state.chat.messages.len(), 4);
+
+        delta.rebase(Some(cursor_at(&sm, 2)), &sm);
+        let (_, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
+        assert_eq!(
+            messages_from,
+            Some(2),
+            "a validated rebase from base-less state must restore suffixes on the same socket"
+        );
+    }
+
+    /// R4: a cursorless rebase leaves a healthy base unchanged — later frames
+    /// keep sending suffixes against it.
+    #[tokio::test]
+    async fn cursorless_rebase_preserves_healthy_base() {
+        let sm = seeded_sm();
+        let delta = SocketDelta::at_attach(Some(cursor_at(&sm, 2)), &sm);
+        delta.rebase(None, &sm);
+        let (_, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
+        assert_eq!(
+            messages_from,
+            Some(2),
+            "a cursorless rebase must leave the healthy base unchanged"
+        );
+    }
+
+    /// R5: repeating the same valid rebase is idempotent — the base is the
+    /// cursor, not a step; frames keep suffixing against it.
+    #[tokio::test]
+    async fn duplicate_same_valid_rebase_is_idempotent() {
+        let sm = seeded_sm();
+        let delta = SocketDelta::at_attach(Some(cursor_at(&sm, 2)), &sm);
+        let cursor = cursor_at(&sm, 4);
+        delta.rebase(Some(cursor.clone()), &sm);
+        delta.rebase(Some(cursor.clone()), &sm);
+        delta.rebase(Some(cursor), &sm);
+        let (_, messages_from) = suffix_parts(forward_one(&sm, &delta).await);
+        assert_eq!(
+            messages_from,
+            Some(4),
+            "duplicate identical valid rebases change nothing"
+        );
     }
 
     /// T2 (emitter): `forward_state` — not `writer_loop` — paces the 20 s
