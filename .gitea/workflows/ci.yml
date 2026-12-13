@@ -153,6 +153,10 @@ jobs:
       # which includes this member.
       - name: Mobile clippy + test
         run: |
+          # sidestore-contracts.sh (via contracts.sh) requires jq and
+          # rust:1.100.0 ships none — install it before the suite runs.
+          apt-get update
+          apt-get install -y --no-install-recommends jq
           cargo clippy --locked -p peakbot-mobile --all-targets -- -D warnings
           cargo test --locked -p peakbot-mobile
           sh mobile/tests/contracts.sh
@@ -163,13 +167,14 @@ jobs:
         run: sh desktop/scripts/test-build-desktop-windows.sh
       # Auto-updater pipeline contract tests: latest.json manifest
       # (updater-manifest.sh) + the .app.tar.gz layout (assemble-app.sh,
-      # rcodesign stubbed by the tests themselves). Hermetic; jq + zip from
-      # apt (rust:1.100.0 ships neither).
+      # rcodesign stubbed by the tests themselves). Hermetic; zip from apt
+      # (rust:1.100.0 ships none). jq comes from the earlier Mobile step —
+      # same job, same container.
       - name: Updater + macOS tarball contract tests
         run: |
           set -eu
           apt-get update
-          apt-get install -y --no-install-recommends jq zip
+          apt-get install -y --no-install-recommends zip
           sh desktop/scripts/test-updater-manifest.sh
           sh desktop/scripts/test-assemble-app-tarball.sh
 

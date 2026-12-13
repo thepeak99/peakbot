@@ -1,0 +1,108 @@
+name: ios
+
+# SideStore distribution: build the unsigned .ipa on the Mac, publish it to
+# the shifu SideStore source (peakbot/sidestore/). Stable tags only — an rc
+# tag skips before build and publish; a dispatch publishes the current app
+# version, which must already have a tag (its commit date IS the publish
+# date — deterministic, never wall-clock). Concurrency-serialized so two
+# runs never fight over the immutable <v>/ keys. No signing secrets here:
+# the whole path is --no-sign.
+on:
+  push:
+    tags: ['[0-9]*']
+  workflow_dispatch:
+
+jobs:
+  sidestore:
+    name: build + publish the unsigned iOS IPA to SideStore
+    runs-on: macos
+    timeout-minutes: 120
+    concurrency:
+      group: sidestore-publish
+      cancel-in-progress: false
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      # Endpoint = Gitea VARIABLE; keys = secrets. Env-only: the publisher
+      # hands them to rclone as RCLONE_CONFIG_SHIFU_* and never prints them.
+      SHIFU_S3_ENDPOINT: ${{ vars.SHIFU_S3_ENDPOINT }}
+      SHIFU_S3_ACCESS_KEY: ${{ secrets.SHIFU_S3_ACCESS_KEY }}
+      SHIFU_S3_SECRET_KEY: ${{ secrets.SHIFU_S3_SECRET_KEY }}
+
+    steps:
+      - name: Resolve TAG + deterministic date (tag commit, never wall clock)
+        run: |
+          set -eu
+          url="https://x-access-token:${GITHUB_TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+          git init -q
+          # Dispatch (no inputs) vs tag push: the ONLY other trigger is a
+          # tag push, so the event name is the whole branch — a runner that
+          # leaves GITHUB_REF_TYPE unset must not silently take the dispatch
+          # path on a tag push.
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            # The version is the app's current one and the tag must exist —
+            # its commit date is the publish date.
+            TAG=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+              mobile/src-tauri/tauri.conf.json | head -n 1)
+            [ -n "$TAG" ] || { echo "❌ no version in mobile/src-tauri/tauri.conf.json" >&2; exit 1; }
+            git fetch --depth=1 "$url" "refs/tags/$TAG" \
+              || { echo "❌ refs/tags/$TAG does not exist — dispatch publishes tagged versions" >&2; exit 1; }
+          else
+            TAG="$GITHUB_REF_NAME"
+            git fetch --depth=1 "$url" "refs/tags/$TAG"
+          fi
+          git checkout --detach FETCH_HEAD
+          DATE=$(git log -1 --format=%cI HEAD | cut -dT -f1)
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "DATE=$DATE" >> "$GITHUB_ENV"
+          echo "📱 TAG=$TAG DATE=$DATE"
+
+      - name: Skip release candidates (the source lists stable versions only)
+        run: |
+          case "$TAG" in
+            *-*) echo "🧪 $TAG is a release candidate — nothing to publish"; echo "SKIP=true" >> "$GITHUB_ENV" ;;
+          esac
+
+      - name: Check required tools
+        run: |
+          for t in make curl jq git npm rclone cargo xcodebuild unzip plutil cmp; do
+            command -v "$t" >/dev/null 2>&1 || { echo "❌ missing tool on runner: $t" >&2; exit 1; }
+          done
+          # macOS ships shasum but not sha256sum (and vice versa) — either one.
+          command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 \
+            || { echo "❌ missing tool on runner: sha256sum or shasum" >&2; exit 1; }
+
+      - name: Reuse the canonical public IPA when it already exists
+        run: |
+          # A retry after a failed publish must reuse the EXISTING public
+          # bytes — fresh build bytes would break the immutable <v>/ copy.
+          [ "${SKIP:-}" = "true" ] && exit 0
+          mkdir -p output/mobile
+          url="https://shifu.patchnotes.com/peakbot/sidestore/$TAG/PeakBot-Mobile-$TAG-ios-unsigned.ipa"
+          if curl -fsSL -o "output/mobile/PeakBot-Mobile-$TAG-ios-unsigned.ipa" "$url"; then
+            echo "♻️  public IPA already exists — reusing its bytes (no rebuild)"
+            echo "IPA_REUSE=true" >> "$GITHUB_ENV"
+          else
+            rm -f "output/mobile/PeakBot-Mobile-$TAG-ios-unsigned.ipa"
+          fi
+
+      - name: Build the unsigned IPA (skipped for rc tags + existing public bytes)
+        run: |
+          if [ "${SKIP:-}" = "true" ]; then
+            echo "🧪 $TAG is an rc — no build"; exit 0
+          fi
+          if [ "${IPA_REUSE:-}" = "true" ]; then
+            echo "♻️  reusing the existing public IPA"
+          else
+            make mobile-ios-unsigned
+          fi
+
+      - name: Publish to the SideStore source (shifu)
+        run: |
+          if [ "${SKIP:-}" = "true" ]; then
+            echo "🧪 $TAG is an rc — nothing to publish"; exit 0
+          fi
+          set -eu
+          sh mobile/scripts/publish-sidestore.sh \
+            --tag "$TAG" \
+            --ipa "output/mobile/PeakBot-Mobile-$TAG-ios-unsigned.ipa" \
+            --date "$DATE"

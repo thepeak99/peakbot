@@ -3,7 +3,7 @@
 # contracts.sh — static contract tests for the Android build
 # (in the style of tests/release.sh).
 #
-# Written BEFORE the implementation: expect RED until the developer lands
+# Locks the mobile implementation:
 #   - mobile/scripts/build-android.sh: the four
 #     CARGO_PROFILE_RELEASE_* size env vars, `npm run tauri --`, `--locked`
 #   - mobile/scripts/smoke-android.sh: every smoke assertion
@@ -14,22 +14,28 @@
 #   - the one-origin mobile shell: the static error page (no IPC), the
 #     deleted native profile machinery and its commands, the
 #     capabilities/loopback.json ACL, and the NSC without the user-CA anchor
-# The ci.yml and lock contracts are GREEN already —
-# they are guards that must stay green.
+# The ci.yml and lock contracts are GREEN guards — they must stay green.
 #
 # The iOS locks live in
 # mobile/tests/ios-contracts.sh and are invoked from here — this file stays
 # the single CI entry point.
 #
+# The SideStore distribution locks (--unsigned build mode, the
+# sidestore-source.sh generator, the publish-sidestore.sh publisher,
+# .gitea/workflows/ios.yml, make mobile-ios-unsigned) live in
+# mobile/tests/sidestore-contracts.sh and are invoked from here too —
+# same single-entry-point rule.
+#
 # Runs NO docker, NO cargo, NO network: pure file greps.
 #
 # Run:  sh mobile/tests/contracts.sh        (from the repo root, or anywhere)
 # Exit: 0 when every check passes (GREEN); 1 with a failing-check list
-#       otherwise (RED — each failure names the missing implementation piece).
+#       otherwise (each failure names the broken implementation piece).
 #
 # CI wiring: `sh mobile/tests/contracts.sh` runs in the `desktop` job of
-# .gitea/workflows/ci.yml (it has no container deps; the `ci` job could
-# run it too).
+# .gitea/workflows/ci.yml, inside the `Mobile clippy + test` step. That
+# step must install jq BEFORE calling this suite (the SideStore locks
+# require it) — a static guard below locks that live line.
 
 set -u
 
@@ -216,6 +222,26 @@ grep_ok "ci: root job runs cargo test --locked" "cargo test --locked" "$CI"
 # contain this exact string.
 grep_bad "ci: no root 'cargo test --workspace'" "cargo test --workspace" "$CI"
 
+# The `Mobile clippy + test` step is the ONLY step that runs this suite,
+# and the delegated sidestore-contracts.sh requires jq — so jq must be
+# installed INSIDE that step, above the suite call. A whole-workflow grep
+# would be invalid: the later updater step installs jq too, AFTER this
+# suite has already run (rust:1.100.0 ships neither tool). Extract just
+# the step's block (up to the next step) and check it in isolation.
+if [ ! -f "$CI" ]; then
+    bad "ci: 'Mobile clippy + test' installs jq before contracts.sh ($CI missing)"
+else
+    MOBILE_STEP=$(awk '/- name: Mobile clippy \+ test/{f=1} f && /- name: Windows desktop static tests/{exit} f' "$CI")
+    live_step=$(printf '%s\n' "$MOBILE_STEP" | grep -v '^[[:space:]]*#')
+    jq_line=$(printf '%s\n' "$live_step" | grep -nE '^[[:space:]]*apt-get[[:space:]]+install[[:space:]]+-y[[:space:]]+--no-install-recommends[[:space:]]+jq[[:space:]]*$' | head -n 1 | cut -d: -f1)
+    run_line=$(printf '%s\n' "$live_step" | grep -nF 'sh mobile/tests/contracts.sh' | head -n 1 | cut -d: -f1)
+    if [ -n "$jq_line" ] && [ -n "$run_line" ] && [ "$jq_line" -lt "$run_line" ]; then
+        ok "ci: 'Mobile clippy + test' installs jq before contracts.sh (live line, above the suite call)"
+    else
+        bad "ci: 'Mobile clippy + test' installs jq before contracts.sh (jq line=${jq_line:-<none>}, contracts call line=${run_line:-<none>}; need a live 'apt-get install -y --no-install-recommends jq' INSIDE that step, above 'sh mobile/tests/contracts.sh')"
+    fi
+fi
+
 # ── resume nudge (T25) ───────────────────────────────────────────────────
 # The mobile shell re-arms the SPA from the window-level lifecycle event
 # (`WindowEvent::Resumed`, cfg(mobile)); the app-level `RunEvent::Resumed`
@@ -243,6 +269,19 @@ if [ -f "$script_dir/ios-contracts.sh" ]; then
     fi
 else
     bad "mobile/tests/ios-contracts.sh exists"
+fi
+
+# ── SideStore distribution (delegates to sidestore-contracts.sh) ──────────
+# Same pattern: its own ✅/❌ lines and counters; its exit status folds into
+# this verdict.
+if [ -f "$script_dir/sidestore-contracts.sh" ]; then
+    if sh "$script_dir/sidestore-contracts.sh"; then
+        ok "sidestore-contracts: SideStore distribution locks pass"
+    else
+        bad "sidestore-contracts: SideStore distribution locks failing (see ❌ above)"
+    fi
+else
+    bad "mobile/tests/sidestore-contracts.sh exists"
 fi
 
 # ── verdict ──────────────────────────────────────────────────────────────
