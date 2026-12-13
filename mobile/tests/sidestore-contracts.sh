@@ -55,7 +55,10 @@
 #   * "bounded retries" = at least 2 attempts, at most 6 (C20).
 #
 # Requires: sh, jq, make, git, standard coreutils (same floor as
-# tests/release.sh). Runs NO docker, NO cargo, NO network.
+# tests/release.sh). The `Mobile clippy + test` step of the desktop job
+# (ci.yml) installs jq before invoking contracts.sh → this suite — that
+# live line is guarded in contracts.sh. Runs NO docker, NO cargo, NO
+# network.
 #
 # Run:  sh mobile/tests/sidestore-contracts.sh   (standalone, from anywhere)
 #       sh mobile/tests/contracts.sh             (CI entry point — calls this)
@@ -63,6 +66,9 @@
 #       otherwise (each failure names the broken implementation piece).
 
 set -u
+
+# Clear preflight: without jq every check would fail misleadingly.
+command -v jq >/dev/null 2>&1 || { echo "❌ sidestore-contracts.sh requires jq" >&2; exit 1; }
 
 script_dir=$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)
 root=$(cd "$script_dir/../.." >/dev/null 2>&1 && pwd)
