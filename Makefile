@@ -4,6 +4,7 @@
         desktop-updater \
         mobile-android-image mobile-android \
         mobile-ios \
+        mobile-ios-unsigned \
         release release-check release-bump release-tag \
         release-build-linux release-build-windows release-build-macos release-build-android \
         release-publish release-publish-shifu release-publish-github release-publish-play
@@ -230,6 +231,18 @@ mobile-android: mobile-android-image
 ##             mobile/scripts/ios-sim.sh.
 mobile-ios:
 	@sh mobile/scripts/build-ios.sh
+
+
+## mobile-ios-unsigned: Build the unsigned .ipa for the SideStore source.
+##                      HOST SCRIPT on a Mac — like mobile-ios, but Tauri
+##                      `--no-sign` (no APPLE_DEVELOPMENT_TEAM needed) and
+##                      the produced IPA is validated (bundle id, short
+##                      version, genuinely unsigned). Deliverable
+##                      output/mobile/PeakBot-Mobile-<v>-ios-unsigned.ipa,
+##                      published by mobile/scripts/publish-sidestore.sh
+##                      (.gitea/workflows/ios.yml).
+mobile-ios-unsigned:
+	@sh mobile/scripts/build-ios.sh --unsigned
 
 
 ## web: Build the web UI (web/dist/) — required for bare `peakbot` to serve the real SPA.

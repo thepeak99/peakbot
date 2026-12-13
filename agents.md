@@ -775,10 +775,12 @@ Where it lives: `src/config/remote.rs` (parse), `src/ui/web/remote/{mod,relay,pr
 
 ## CI (Gitea Actions)
 
-Two workflows on runner `shinpachi` (label `dind`):
+Two workflows on runner `shinpachi` (label `dind`), plus the SideStore lane on the
+`macos` runner (axlotl):
 
 - **`ci.yml`** — `rust:1.100.0` container. Job `ci` = release contract tests (`sh tests/release.sh`, hermetic — Makefile targets + `release.yml`) → Node 22 frontend gate (`web/`: `npm ci` + lint/typecheck/test/build) → `cargo fmt --all -- --check` → `cargo clippy --all-targets --locked -- -D warnings` → `cargo test --workspace --locked` → Local edition: `cargo clippy --locked --lib --no-default-features -- -D warnings`, `cargo test --locked --lib --no-default-features`, and the canary `cargo test --locked --lib --no-default-features local_edition_canary -- --exact` (must print `1 passed`). Job `desktop` = the full desktop workspace (`--manifest-path desktop/Cargo.toml --workspace`) with the same fmt/clippy/test trio — after apt-installing the Tauri webkit deps (same set as `Dockerfile.desktop-linux`) and `touch`ing a placeholder sidecar binary (tauri-build requires `bundle.externalBin` to exist) — plus the Windows portable-exe static tests (`desktop/scripts/test-build-desktop-windows.sh`) and the auto-updater + macOS tarball contract tests (`desktop/scripts/test-updater-manifest.sh`, `desktop/scripts/test-assemble-app-tarball.sh`, after apt-installing `jq` + `zip`). No node/web build there: `desktop/ui` is committed static files.
 - **`release.yml`** — on tag push (`push: tags: ['*']`), on the `dind` runner (Alpine host driving the host docker daemon, no job container, `timeout-minutes: 300`, secret `RELEASE_TOKEN` → env `GITEA_TOKEN`): pure-git checkout, tool check (incl. `rclone`, `apk add --no-cache rclone` before it), then `make release TAG=$GITHUB_REF_NAME PRUNE=1 CONTAINER_BUILDER=docker GITEA_URL=… OWNER=… REPO=…`.
+- **`ios.yml`** — the macOS SideStore lane (runner `macos`, axlotl). On a stable `X.Y.Z` tag push (RC tags skip before build and publish) it builds the unsigned IPA with `make mobile-ios-unsigned` and publishes it to the shifu `peakbot/sidestore/` source — a separate tree from the ten release assets and `make release`, so it never touches `latest.json` or the existing `peakbot/<v>/` assets. `workflow_dispatch` (no inputs) publishes the version read from `mobile/src-tauri/tauri.conf.json`, which must already be tagged; a retry reuses the already-published IPA bytes.
 
 (Reproduce `ci` locally with exactly those commands; autofix with `cargo fmt --all` + `cargo clippy --fix --allow-dirty [--tests]`.)
 

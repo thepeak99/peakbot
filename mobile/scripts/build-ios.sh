@@ -3,22 +3,32 @@
 # build-ios.sh — PeakBot Mobile iOS .ipa build.
 #
 # Host script on the Mac (Xcode can't run in a container). The single
-# entry point for `make mobile-ios`.
+# entry point for `make mobile-ios` and `make mobile-ios-unsigned`.
 #
 # Steps:
 #   1. assert the pinned Xcode (axlotl floor: 26.3)
 #   2. APPLE_DEVELOPMENT_TEAM from the human's environment (never the repo)
+#      — signed mode only; --unsigned needs no team
 #   3. web/dist (always rebuilt — the Local core embeds the SPA)
 #   4. cd mobile && npm ci (@tauri-apps/cli 2.12.4 devDependency)
-#   5. npm run tauri -- ios build --target aarch64
-#      --export-method app-store-connect
-#   6. output/mobile/PeakBot-Mobile-<v>-ios.ipa (<v> from tauri.conf.json)
-#      → uploaded by the human via Transporter / xcrun altool
+#   5. signed:   npm run tauri -- ios build --target aarch64
+#                --export-method app-store-connect
+#      unsigned: npm run tauri -- ios build --target aarch64 --no-sign
+#   6. output/mobile/PeakBot-Mobile-<v>-ios[-unsigned].ipa (<v> from
+#      tauri.conf.json). Unsigned mode validates the produced IPA first
+#      (bundle id, short version, no _CodeSignature / embedded.mobileprovision).
 #
 # Signing identities never go to the agent: no xtrace, and the team
 # arrives as the human's env var, never on argv.
 
 set -eu
+
+UNSIGNED=0
+case "${1:-}" in
+  --unsigned) UNSIGNED=1 ;;
+  "") ;;
+  *) echo "usage: $(basename "$0") [--unsigned]" >&2; exit 1 ;;
+esac
 
 # The worktree root (this script lives at mobile/scripts/).
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -42,9 +52,13 @@ esac
 echo "🛠️  $xcode_line"
 
 # 2. The team comes from the human's environment — never from the repo.
-[ -n "${APPLE_DEVELOPMENT_TEAM:-}" ] \
-    || { echo "❌ APPLE_DEVELOPMENT_TEAM is not set (the human's team)" >&2; exit 1; }
-export APPLE_DEVELOPMENT_TEAM
+#    Unsigned mode (SideStore) is built without a signing identity, so the
+#    team gate applies to the signed mode only.
+if [ "$UNSIGNED" -eq 0 ]; then
+  [ -n "${APPLE_DEVELOPMENT_TEAM:-}" ] \
+      || { echo "❌ APPLE_DEVELOPMENT_TEAM is not set (the human's team)" >&2; exit 1; }
+  export APPLE_DEVELOPMENT_TEAM
+fi
 
 # Version: mobile/src-tauri/tauri.conf.json (the single source of truth;
 # the Makefile's release-bump keeps it in sync with the root Cargo.toml).
@@ -63,19 +77,51 @@ touch "$root/web/dist/.gitkeep"
 #    through `npm run tauri --`, never a global tauri.
 (cd "$mobile" && npm ci --no-audit --no-fund)
 
-# 5. The app-store archive + export. Tauri 2.12's `ios build`
-#    archives and signs for the device; with the team it exports the .ipa.
+# 5. The app archive (+ export in signed mode). Tauri 2.12's `ios build`
+#    archives the app; the team + export method produce the store .ipa,
+#    --no-sign produces the unsigned .ipa SideStore installs.
 find "$mobile/src-tauri/gen/apple/build" -name '*.ipa' -exec rm -f {} + 2>/dev/null || true
-echo "🔨 npm run tauri -- ios build --target aarch64 --export-method app-store-connect"
-(cd "$mobile" && npm run tauri -- ios build --target aarch64 \
-    --export-method app-store-connect --ci)
+if [ "$UNSIGNED" -eq 1 ]; then
+  echo "🔨 npm run tauri -- ios build --target aarch64 --no-sign --ci"
+  (cd "$mobile" && npm run tauri -- ios build --target aarch64 --no-sign --ci)
+else
+  echo "🔨 npm run tauri -- ios build --target aarch64 --export-method app-store-connect"
+  (cd "$mobile" && npm run tauri -- ios build --target aarch64 \
+      --export-method app-store-connect --ci)
+fi
 
-# 6. Deliverable: output/mobile/PeakBot-Mobile-<v>-ios.ipa.
+# 6. Deliverable: output/mobile/PeakBot-Mobile-<v>-ios[-unsigned].ipa.
 # Tauri exports it under gen/apple/build/<arch>/ (cargo-mobile2 export_dir).
 ipa_src=$(find "$mobile/src-tauri/gen/apple/build" -name '*.ipa' 2>/dev/null | head -n 1)
 [ -n "$ipa_src" ] && [ -f "$ipa_src" ] \
     || { echo "❌ no .ipa found under $mobile/src-tauri/gen/apple/build" >&2; exit 1; }
 mkdir -p "$root/output/mobile"
-cp "$ipa_src" "$root/output/mobile/PeakBot-Mobile-$VERSION-ios.ipa"
-ls -lh "$root/output/mobile/PeakBot-Mobile-$VERSION-ios.ipa"
-echo "✅ $root/output/mobile/PeakBot-Mobile-$VERSION-ios.ipa (the human uploads it: Transporter / xcrun altool)"
+
+if [ "$UNSIGNED" -eq 1 ]; then
+  # The unsigned artifact is the SideStore truth — validate it before
+  # delivering: right bundle, right version, genuinely unsigned.
+  vtmp=$(mktemp -d)
+  trap 'rm -rf "$vtmp"' EXIT
+  unzip -q "$ipa_src" -d "$vtmp/x" \
+      || { echo "❌ the .ipa is not a valid zip: $ipa_src" >&2; exit 1; }
+  app="$vtmp/x/Payload/PeakBot.app"
+  [ -f "$app/Info.plist" ] \
+      || { echo "❌ no Payload/PeakBot.app/Info.plist in the IPA" >&2; exit 1; }
+  [ ! -e "$app/_CodeSignature" ] \
+      || { echo "❌ the IPA is signed (_CodeSignature present) — --unsigned expects unsigned" >&2; exit 1; }
+  [ ! -e "$app/embedded.mobileprovision" ] \
+      || { echo "❌ the IPA carries embedded.mobileprovision — --unsigned expects unsigned" >&2; exit 1; }
+  bundle=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist") || bundle=
+  [ "$bundle" = "sh.shifu.mobile" ] \
+      || { echo "❌ bundle id '$bundle' ≠ sh.shifu.mobile" >&2; exit 1; }
+  ver=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist") || ver=
+  [ "$ver" = "$VERSION" ] \
+      || { echo "❌ CFBundleShortVersionString '$ver' ≠ tauri.conf.json version '$VERSION'" >&2; exit 1; }
+  out="$root/output/mobile/PeakBot-Mobile-$VERSION-ios-unsigned.ipa"
+else
+  out="$root/output/mobile/PeakBot-Mobile-$VERSION-ios.ipa"
+fi
+cp "$ipa_src" "$out"
+ls -lh "$out"
+echo "✅ $out"
+[ "$UNSIGNED" -eq 1 ] || echo "   (the human uploads it: Transporter / xcrun altool)"

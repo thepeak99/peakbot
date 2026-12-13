@@ -35,6 +35,25 @@ Your config and data stay on the phone and are excluded from backups.
 On first launch the wizard offers either "Set up an AI provider on this device" or
 "Connect to my PeakBot server" (no API key needed for the latter).
 
+## Install on iPhone (SideStore)
+
+PeakBot Mobile for iOS is distributed through a **SideStore** source instead of the
+App Store: CI publishes an unsigned IPA, and SideStore re-signs it with your Apple
+Account so you can install and run it on your iPhone.
+
+- **Source:** `https://shifu.patchnotes.com/peakbot/sidestore/source.json`
+- **One-click install:** open
+  `sidestore://source?url=https%3A%2F%2Fshifu.patchnotes.com%2Fpeakbot%2Fsidestore%2Fsource.json`
+  (or paste the source URL into SideStore).
+- SideStore **re-signs with your Apple Account** — no App Store or developer
+  profile is needed.
+- Install and refresh require **LocalDevVPN + Wi-Fi**.
+- **Free Apple account limits:** up to three apps, and the re-signature expires
+  after seven days — re-import from the same source to refresh.
+- **Updates** come through the same source: re-open it in SideStore and update.
+- Each version ships a **SHA256SUMS** (`peakbot/sidestore/<v>/SHA256SUMS`) so you
+  can verify the IPA you install.
+
 ## Notify me when the agent finishes
 
 The app sends no push notifications itself. To be told when a task is done, use a
@@ -115,6 +134,65 @@ skipped). To retry just the Play step on a machine that has the AAB:
 
 ```sh
 make release-publish-play TAG=<v>      # needs PLAY_SERVICE_ACCOUNT_JSON in the env
+```
+
+## iOS releases (automated)
+
+A stable `X.Y.Z` tag push triggers `.gitea/workflows/ios.yml` on the macOS runner
+(axlotl); release candidates are skipped. It builds the unsigned IPA and publishes
+it to the SideStore source under `peakbot/sidestore/` — a separate tree from the ten
+release assets and `make release`, so `latest.json` and the existing `peakbot/<v>/`
+assets are never touched.
+
+**Per version `<v>`, published under `peakbot/sidestore/<v>/`:**
+
+| File | Mutability |
+|---|---|
+| `PeakBot-Mobile-<v>-ios-unsigned.ipa` | immutable |
+| `entry.json` | immutable |
+| `SHA256SUMS` | immutable |
+
+- `icon.png` (at the `peakbot/sidestore/` root) is **mutable** — re-uploaded each
+  publish.
+- `source.json` (at the `peakbot/sidestore/` root) is **generated last**, derived
+  from the remote set of `entry.json` files, and **never hand-edited**. Upload order
+  is IPA → SHA256SUMS → entry.json → icon.png → source.json.
+
+**Trigger and dispatch:**
+
+- **Tag push:** the version is the tag.
+- **`workflow_dispatch` (no inputs):** the version is read from
+  `mobile/src-tauri/tauri.conf.json`; that tag must already exist, so dispatch only
+  bootstraps/recover a version that is tagged — it never invents one.
+- The publish date is the tag's commit date (deterministic, never wall-clock).
+
+**Retry:** if the IPA is already published, a retry reuses the canonical public IPA
+bytes instead of rebuilding (fresh bytes would break the immutable copy).
+
+**Local build verb:** `make mobile-ios-unsigned` — builds
+`output/mobile/PeakBot-Mobile-<v>-ios-unsigned.ipa` on a Mac with Xcode 26.3, no
+`APPLE_DEVELOPMENT_TEAM` needed.
+
+**Acceptance checks:** the first real build, and importing the source on a device.
+
+**Runner one-time prerequisites (a human, once, on the Mac):**
+
+- Apple-silicon Mac `axlotl.local` with a repo-level Gitea runner named `axlotl` and
+  label `macos:host`, started via `launchd` in the GUI user session.
+- Xcode 26.3 + the iOS platform; pinned Rust/iOS targets; Node 22, `npm`, `jq`,
+  `rclone`, `curl`, `unzip`, `plutil`, and `sha256sum` (or `shasum`).
+- The Gitea **variable** `SHIFU_S3_ENDPOINT` and the secrets `SHIFU_S3_ACCESS_KEY` /
+  `SHIFU_S3_SECRET_KEY`.
+- No signing identity, keychain, or CocoaPods required.
+
+Register the runner once (placeholders — never a real token):
+
+```sh
+gitea-runner register --no-interactive \
+  --instance https://<gitea.example.com> \
+  --token <registration-token> \
+  --name axlotl \
+  --labels macos:host
 ```
 
 ## Not supported

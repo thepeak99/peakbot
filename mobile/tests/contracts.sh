@@ -3,7 +3,7 @@
 # contracts.sh — static contract tests for the Android build
 # (in the style of tests/release.sh).
 #
-# Written BEFORE the implementation: expect RED until the developer lands
+# Locks the mobile implementation:
 #   - mobile/scripts/build-android.sh: the four
 #     CARGO_PROFILE_RELEASE_* size env vars, `npm run tauri --`, `--locked`
 #   - mobile/scripts/smoke-android.sh: every smoke assertion
@@ -14,18 +14,23 @@
 #   - the one-origin mobile shell: the static error page (no IPC), the
 #     deleted native profile machinery and its commands, the
 #     capabilities/loopback.json ACL, and the NSC without the user-CA anchor
-# The ci.yml and lock contracts are GREEN already —
-# they are guards that must stay green.
+# The ci.yml and lock contracts are GREEN guards — they must stay green.
 #
 # The iOS locks live in
 # mobile/tests/ios-contracts.sh and are invoked from here — this file stays
 # the single CI entry point.
 #
+# The SideStore distribution locks (--unsigned build mode, the
+# sidestore-source.sh generator, the publish-sidestore.sh publisher,
+# .gitea/workflows/ios.yml, make mobile-ios-unsigned) live in
+# mobile/tests/sidestore-contracts.sh and are invoked from here too —
+# same single-entry-point rule.
+#
 # Runs NO docker, NO cargo, NO network: pure file greps.
 #
 # Run:  sh mobile/tests/contracts.sh        (from the repo root, or anywhere)
 # Exit: 0 when every check passes (GREEN); 1 with a failing-check list
-#       otherwise (RED — each failure names the missing implementation piece).
+#       otherwise (each failure names the broken implementation piece).
 #
 # CI wiring: `sh mobile/tests/contracts.sh` runs in the `desktop` job of
 # .gitea/workflows/ci.yml (it has no container deps; the `ci` job could
@@ -243,6 +248,19 @@ if [ -f "$script_dir/ios-contracts.sh" ]; then
     fi
 else
     bad "mobile/tests/ios-contracts.sh exists"
+fi
+
+# ── SideStore distribution (delegates to sidestore-contracts.sh) ──────────
+# Same pattern: its own ✅/❌ lines and counters; its exit status folds into
+# this verdict.
+if [ -f "$script_dir/sidestore-contracts.sh" ]; then
+    if sh "$script_dir/sidestore-contracts.sh"; then
+        ok "sidestore-contracts: SideStore distribution locks pass"
+    else
+        bad "sidestore-contracts: SideStore distribution locks failing (see ❌ above)"
+    fi
+else
+    bad "mobile/tests/sidestore-contracts.sh exists"
 fi
 
 # ── verdict ──────────────────────────────────────────────────────────────
