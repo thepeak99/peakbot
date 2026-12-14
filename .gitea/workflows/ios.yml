@@ -4,9 +4,11 @@ name: ios
 # the shifu SideStore source (peakbot/sidestore/). Stable tags only — an rc
 # tag skips before build and publish; a dispatch publishes the current app
 # version, which must already have a tag (its commit date IS the publish
-# date — deterministic, never wall-clock). Concurrency-serialized so two
-# runs never fight over the immutable <v>/ keys. No signing secrets here:
-# the whole path is --no-sign.
+# date — deterministic, never wall-clock). The build consumes the
+# TRIGGERING/WORKSPACE ref checkout@v4 placed — $TAG is publication
+# identity/date only, never a tree switch (run1397/job1469).
+# Concurrency-serialized so two runs never fight over the immutable <v>/
+# keys. No signing secrets here: the whole path is --no-sign.
 on:
   push:
     tags: ['[0-9]*']
@@ -22,13 +24,39 @@ jobs:
       cancel-in-progress: false
     env:
       GITHUB_TOKEN: ${{ github.token }}
-      # Endpoint = Gitea VARIABLE; keys = secrets. Env-only: the publisher
-      # hands them to rclone as RCLONE_CONFIG_SHIFU_* and never prints them.
-      SHIFU_S3_ENDPOINT: ${{ vars.SHIFU_S3_ENDPOINT }}
+      # Keys = secrets; the ENDPOINT is a MAC-LANE LITERAL, not the Gitea
+      # variable. Env-only: the publisher hands them to rclone as
+      # RCLONE_CONFIG_SHIFU_* and never prints them.
+      # run1029/job1474: vars.SHIFU_S3_ENDPOINT = http://minio.service.consul:9000 —
+      # Consul-only DNS, unresolvable on Axlotl (the mac runner, 10.2.0.14), so
+      # publish died. minio.nomad pins NO node (count=1, docker, no
+      # constraint) and 10.1.0.20 (pi5-1) is its current host — stable since
+      # 2026-11-27, port 9000 static per minio.nomad. The dind/release lane
+      # keeps the vars convention (in-cluster, Consul DNS resolves); this
+      # macOS SideStore lane alone overrides it with the proven reachable
+      # path-style endpoint. If minio ever reschedules off pi5-1, update this
+      # line + contract D23 together.
+      SHIFU_S3_ENDPOINT: http://10.1.0.20:9000
       SHIFU_S3_ACCESS_KEY: ${{ secrets.SHIFU_S3_ACCESS_KEY }}
       SHIFU_S3_SECRET_KEY: ${{ secrets.SHIFU_S3_SECRET_KEY }}
 
     steps:
+      # The instance-scoped runner starts with an EMPTY workspace
+      # (run1396/job1468 died reading mobile/src-tauri/tauri.conf.json
+      # here). fetch-depth: 0 — the dispatch path resolves TAG from
+      # tauri.conf.json, then fetches refs/tags/$TAG and reads the tag
+      # commit's date; persist-credentials: false — nothing after this
+      # step git-pushes (publish goes to S3 via rclone). This checkout
+      # also places the TRIGGERING/WORKSPACE ref — the tree the build
+      # below consumes: a tag push lands on its tag, a dispatch builds
+      # its selected branch. Resolve never switches that tree to
+      # $TAG (run1397/job1469: detaching onto the tag 0.31.0 tree built
+      # a Makefile that predated the unsigned-iPA target).
+      - name: Checkout (full history + tags, no persisted credential)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Resolve TAG + deterministic date (tag commit, never wall clock)
         run: |
           set -eu
@@ -50,8 +78,12 @@ jobs:
             TAG="$GITHUB_REF_NAME"
             git fetch --depth=1 "$url" "refs/tags/$TAG"
           fi
-          git checkout --detach FETCH_HEAD
-          DATE=$(git log -1 --format=%cI HEAD | cut -dT -f1)
+          # TAG + DATE are publication identity and date ONLY — the build
+          # below runs on the ref checkout@v4 already placed (the
+          # triggering / workspace ref), never on the tag's tree. The date
+          # comes from the fetched tag commit (FETCH_HEAD), not the
+          # workspace HEAD and never wall clock.
+          DATE=$(git log -1 --format=%cI FETCH_HEAD | cut -dT -f1)
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "DATE=$DATE" >> "$GITHUB_ENV"
           echo "📱 TAG=$TAG DATE=$DATE"
@@ -85,7 +117,69 @@ jobs:
             rm -f "output/mobile/PeakBot-Mobile-$TAG-ios-unsigned.ipa"
           fi
 
+      # run1401/job1473: env-delivered config died here. The step-scoped
+      # GIT_CONFIG_GLOBAL env reached the step shell — the early probe
+      # PASSED — yet the git fetch inside the Xcode Rust phase STILL
+      # failed with "could not read Username": Xcode's
+      # PhaseScriptExecution strips the step env (GIT_CONFIG_GLOBAL,
+      # GIT_TERMINAL_PROMPT) before it hands cargo -> git a process
+      # tree, so env is the ONE delivery channel that fails exactly where
+      # the token is needed. Deliver the config by PATH instead: the
+      # repo-proven default (ci.yml's convention), $HOME/.gitconfig via
+      # `git config --global` — every git invocation finds it BY PATH,
+      # env-stripping cannot hide it. That is only safe because the
+      # global write is BOUNDED:
+      #   1. PRE-CLEAN — the wiring below first removes any stale
+      #      $HOME/.gitconfig: this dedicated runner keeps no persistent
+      #      git settings, and pre-clean self-heals a stale/rotated token
+      #      a prior hard crash left behind (its cleanup never ran);
+      #   2. PERMA-CRYPTO-ONLY stanza — just the insteadOf rewrite with
+      #      the real secret, nothing else in the file;
+      #   3. GUARANTEED CLEANUP — the if: always() step after the build
+      #      deletes the file before publish and asserts no credential
+      #      file/token persists. Nothing in this step ever prints the
+      #      config or the token (the runner masks the secret in logs).
+      - name: Wire perma-crypto auth into $HOME/.gitconfig + probe at the locked rev
+        run: |
+          if [ "${SKIP:-}" = "true" ]; then
+            echo "🧪 $TAG is an rc — no build, no auth wiring"; exit 0
+          fi
+          set -eu
+          [ -n "${{ secrets.PERMA_CRYPTO_TOKEN }}" ] || { echo "❌ PERMA_CRYPTO_TOKEN secret missing/empty" >&2; exit 1; }
+          # Bounded lifecycle 1/3 — PRE-CLEAN: wipe any stale runner-global
+          # config BEFORE writing (self-heals a hard-crash leftover).
+          rm -f "$HOME/.gitconfig"
+          # Shell-local no-prompt: a bad/rotated token must fail the probe
+          # HERE instead of hanging on a credential prompt. Local on
+          # purpose — the Xcode phase finds its config by path, not env.
+          export GIT_TERMINAL_PROMPT=0
+          git config --global \
+            url."https://x-access-token:${{ secrets.PERMA_CRYPTO_TOKEN }}@git.patchnotes.com/ai-bots/perma-crypto".insteadOf \
+            https://git.patchnotes.com/ai-bots/perma-crypto
+          # Early auth check at the locked rev — run1399/1471/1472/1473 all
+          # died inside cargo's fetch of this dep, minutes into the Xcode
+          # build. A missing/rotated token must fail HERE, cheaply.
+          REV=$(sed -n 's/.*perma-crypto.*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml | head -n 1)
+          [ -n "$REV" ] || { echo "❌ no perma-crypto rev in Cargo.toml" >&2; exit 1; }
+          git ls-remote https://git.patchnotes.com/ai-bots/perma-crypto.git >/dev/null
+          probe=$(mktemp -d)
+          git init -q "$probe"
+          git -C "$probe" fetch -q --depth=1 https://git.patchnotes.com/ai-bots/perma-crypto.git "$REV"
+          git -C "$probe" cat-file -e "${REV}^{commit}"
+          rm -rf "$probe"
+          echo "🔐 perma-crypto auth OK at $REV (early probe passed)"
+
       - name: Build the unsigned IPA (skipped for rc tags + existing public bytes)
+        env:
+          # The ONLY env this step needs: CARGO_NET_GIT_FETCH_WITH_CLI —
+          # cargo's own hint in job1471's log: libgit2 could not
+          # authenticate the private perma-crypto dep; the git CLI can.
+          # That git CLI reads the insteadOf rewrite from $HOME/.gitconfig
+          # BY PATH (written by the wiring step above) — no GIT_CONFIG_*
+          # env here, because Xcode's PhaseScriptExecution strips step env
+          # before cargo -> git (run1401/job1473): env is the one channel
+          # that does not survive the process tree.
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           if [ "${SKIP:-}" = "true" ]; then
             echo "🧪 $TAG is an rc — no build"; exit 0
@@ -95,6 +189,24 @@ jobs:
           else
             make mobile-ios-unsigned
           fi
+
+      # Guaranteed cleanup — if: always() so the token file dies even after
+      # a failed build, immediately after the build and BEFORE publish
+      # (publish needs no auth — it goes to S3 via rclone). Bounded
+      # lifecycle 3/3: delete $HOME/.gitconfig (the only credential file
+      # this job writes) and ASSERT no credential file/token persists —
+      # the persistent runner HOME is left exactly as it was found,
+      # credential-free.
+      - name: Cleanup $HOME/.gitconfig (always — no credential persists before publish)
+        if: always()
+        run: |
+          set -u
+          rm -f "$HOME/.gitconfig"
+          [ ! -e "$HOME/.gitconfig" ] || { echo "❌ $HOME/.gitconfig still on disk after cleanup" >&2; exit 1; }
+          if [ -f "$HOME/.git-credentials" ] && grep -qF 'x-access-token' "$HOME/.git-credentials"; then
+            echo "❌ token leaked into $HOME/.git-credentials" >&2; exit 1
+          fi
+          echo "🧹 $HOME/.gitconfig deleted before publish; no credential file persists"
 
       - name: Publish to the SideStore source (shifu)
         run: |
