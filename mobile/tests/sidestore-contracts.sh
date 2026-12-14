@@ -15,7 +15,9 @@
 #   - .gitea/workflows/ios.yml: the tag-push (+ input-less dispatch) macOS
 #     workflow with the sidestore-publish concurrency group and the
 #     canonical-IPA retry/reuse check. The dispatch-vs-push branch keys on
-#     GITHUB_EVENT_NAME (never GITHUB_REF_TYPE), and the named tool
+#     GITHUB_EVENT_NAME (never GITHUB_REF_TYPE), the build consumes the
+#     TRIGGERING/WORKSPACE ref (Resolve never detaches onto $TAG's tree —
+#     TAG is publication identity/date only), and the named tool
 #     preflight covers the lane's WHOLE toolset — incl. cargo, xcodebuild,
 #     unzip, plutil, cmp and sha256sum|shasum.
 #   - Makefile: the mobile-ios-unsigned target (PHONY + help)
@@ -1031,6 +1033,202 @@ else
         else
             bad "D17 ios.yml: tool preflight covers the whole lane's toolset (missing in the tools step:$why)"
         fi
+    fi
+
+    # D18: the instance-scoped runner starts with an EMPTY workspace
+    # (run1396/job1468: the dispatch path sed-reads
+    # mobile/src-tauri/tauri.conf.json before any checkout and died
+    # there). The lane needs a full-enough checkout BEFORE every
+    # repo-file read, build, and publish step:
+    #   * actions/checkout@v4 — the repo convention for the JS action
+    #     (it needs node on the runner; the macOS runner ships it);
+    #   * fetch-depth: 0 — Resolve-TAG fetches refs/tags/$TAG and reads
+    #     the tag commit's date, so the default shallow depth breaks it;
+    #   * persist-credentials: false — the lane never git-pushes
+    #     (publish goes to S3), so no token persists into .git/config.
+    # Probe LIVE lines only (full-line comments stripped, line numbers
+    # kept): a comment mentioning tauri.conf.json must not count as a
+    # repo-file read.
+    live_n=$(grep -nv '^[[:space:]]*#' "$IW" 2>/dev/null)
+    co_line=$(printf '%s\n' "$live_n" | grep -F 'uses: actions/checkout@' | head -n 1 | cut -d: -f1)
+    if [ -z "$co_line" ]; then
+        bad "D18 ios.yml: a checkout step exists before any repo-file read/build/publish (no 'uses: actions/checkout@' in the workflow)"
+    elif ! grep -qF 'actions/checkout@v4' "$IW"; then
+        bad "D18 ios.yml: checkout uses the repo-convention version actions/checkout@v4"
+    else
+        d18_ok=1; d18_why=""
+        # line-order: the checkout precedes the tauri.conf.json read,
+        # the build, and the publish call (the three repo-file consumers).
+        tauri_line=$(printf '%s\n' "$live_n" | grep -F 'mobile/src-tauri/tauri.conf.json' | head -n 1 | cut -d: -f1)
+        if [ -z "$tauri_line" ] || [ "$co_line" -ge "$tauri_line" ]; then
+            d18_ok=0; d18_why="${d18_why}order(tauri.conf.json co=$co_line tauri=$tauri_line)"
+        fi
+        bld_live=$(printf '%s\n' "$live_n" | grep -F 'mobile-ios-unsigned' | head -n 1 | cut -d: -f1)
+        if [ -n "$bld_live" ] && [ "$co_line" -ge "$bld_live" ]; then
+            d18_ok=0; d18_why="${d18_why}order(build)"
+        fi
+        pub_live=$(printf '%s\n' "$live_n" | grep -F 'publish-sidestore.sh' | head -n 1 | cut -d: -f1)
+        if [ -n "$pub_live" ] && [ "$co_line" -ge "$pub_live" ]; then
+            d18_ok=0; d18_why="${d18_why}order(publish)"
+        fi
+        # enoughness: full history + tags, no persisted credential.
+        printf '%s\n' "$live_iw" | grep -qE 'fetch-depth:[[:space:]]*0' \
+            || { d18_ok=0; d18_why="${d18_why}fetch-depth:0"; }
+        printf '%s\n' "$live_iw" | grep -qE 'persist-credentials:[[:space:]]*false' \
+            || { d18_ok=0; d18_why="${d18_why}persist-credentials:false"; }
+        if [ "$d18_ok" -eq 1 ]; then
+            ok "D18 ios.yml: actions/checkout@v4 (fetch-depth:0, persist-credentials:false) precedes every repo-file read/build/publish"
+        else
+            bad "D18 ios.yml: full-enough checkout before first repo-file read (offending:$d18_why)"
+        fi
+    fi
+
+    # D19: the build consumes the TRIGGERING/WORKSPACE ref checkout@v4
+    # placed — a tag push lands on its tag THERE, a dispatch builds its
+    # selected branch — and Resolve never switches the tree to $TAG.
+    # run1397/job1469: a `git checkout --detach FETCH_HEAD` in Resolve
+    # moved the workspace onto the tag 0.31.0 tree, whose Makefile
+    # predated mobile-ios-unsigned — the build died on the missing target.
+    # $TAG survives as publication identity/date ONLY. Probe LIVE lines
+    # (full-line comments stripped): a comment naming the dead detach must
+    # not satisfy the contract.
+    if printf '%s' "$live_iw" | grep -qE 'git[[:space:]]+checkout'; then
+        bad "D19 ios.yml: build runs on the triggering/workspace ref — no live 'git checkout' switches the tree to \$TAG (Resolve must not detach onto the tag)"
+    else
+        ok "D19 ios.yml: build runs on the triggering/workspace ref (no live 'git checkout' — \$TAG selects identity/date, never the build tree)"
+    fi
+
+    # D20: the tag/date validation survives the de-detach — the publish
+    # date is still read from the FETCHED TAG COMMIT (FETCH_HEAD), never
+    # from the workspace HEAD (the dispatched branch's tree) and never
+    # wall clock (D11b). Same FETCH_HEAD works for both paths: a tag push
+    # fetches its own tag ref, a dispatch fetches refs/tags/$TAG and
+    # fails loudly when it does not exist (D10).
+    if printf '%s' "$live_iw" | grep -qE 'git[[:space:]]+log[[:space:]]+-1[[:space:]]+--format=%cI[[:space:]]+FETCH_HEAD'; then
+        ok "D20 ios.yml: publish date from the fetched tag commit (FETCH_HEAD — tag identity/date validation kept after the de-detach)"
+    else
+        bad "D20 ios.yml: publish date from the fetched tag commit (no live 'git log -1 --format=%cI FETCH_HEAD' in the workflow)"
+    fi
+
+    # D21: private-dep auth BEFORE the build, delivered via the repo-proven
+    # DEFAULT git-config location — $HOME/.gitconfig, written with
+    # `git config --global` — NOT via env. run1399/job1471: cargo died on
+    # the private perma-crypto git dep, no token wired. run1401/job1473:
+    # the JOB-TEMPORARY GIT_CONFIG_GLOBAL env passed the early probe, yet
+    # the git fetch inside the Xcode Rust phase STILL died on "could not
+    # read Username" — Xcode's PhaseScriptExecution strips the step env
+    # (GIT_CONFIG_GLOBAL, GIT_TERMINAL_PROMPT) before it hands cargo ->
+    # git a process tree, so env is the ONE delivery channel that fails
+    # here. git finds $HOME/.gitconfig BY PATH; no env can hide it. The
+    # live `git config --global` wiring must precede the
+    # `make mobile-ios-unsigned` line, and BOTH retired env-delivered
+    # designs (GIT_CONFIG_GLOBAL, GIT_CONFIG_COUNT) must be gone from
+    # live lines: the default-location design replaced them, not joined.
+    d21_wire=$(printf '%s' "$live_iw" | grep -n 'git config --global' | head -n 1 | cut -d: -f1)
+    d21_bld=$(printf '%s' "$live_iw" | grep -n 'make mobile-ios-unsigned' | head -n 1 | cut -d: -f1)
+    d21_token=0
+    printf '%s' "$live_iw" | grep -qF 'secrets.PERMA_CRYPTO_TOKEN' && d21_token=1
+    d21_envleft=$(printf '%s' "$live_iw" | grep -cE 'GIT_CONFIG_(GLOBAL|COUNT)' || true)
+    d21_order=""
+    if [ -n "$d21_wire" ] && [ -n "$d21_bld" ] && [ "$d21_wire" -lt "$d21_bld" ]; then
+        d21_order="${d21_wire}<${d21_bld}"
+    fi
+    if [ -n "$d21_order" ] && [ "$d21_token" = 1 ] && [ "$d21_envleft" = 0 ]; then
+        ok "D21 ios.yml: private-dep auth via default \$HOME/.gitconfig rewrite (live 'git config --global' + PERMA_CRYPTO_TOKEN) wired before the build ($d21_order); env-delivered designs retired (no live GIT_CONFIG_GLOBAL/GIT_CONFIG_COUNT)"
+    else
+        bad "D21 ios.yml: private-dep auth wired before the build via \$HOME/.gitconfig (wire=${d21_wire:-none} order=${d21_order:-none} token=$d21_token env-leftover=$d21_envleft)"
+    fi
+
+    # D21b: the exact safe mechanism — the rewrite reuses ci.yml's PROVEN
+    # convention, `git config --global url."https://x-access-token:<token>@…"
+    # .insteadOf`, written into the DEFAULT location $HOME/.gitconfig, plus:
+    #   * GIT_TERMINAL_PROMPT=0 as a SHELL-LOCAL export in the wiring step
+    #     (a missing/rotated token fails the probe instead of hanging the
+    #     build on a credential prompt — env beyond that step is both
+    #     useless (Xcode strips it) and unchecked (nothing else runs git
+    #     with it));
+    #   * CARGO_NET_GIT_FETCH_WITH_CLI=true in the build env (cargo's own
+    #     hint in job1471's log: libgit2 could not authenticate; the git
+    #     CLI can — and that CLI reads the rewrite BY PATH, no env);
+    #   * an EARLY `git ls-remote` auth probe at the locked Cargo.toml rev,
+    #     before make, so a bad token costs seconds, not the whole Xcode
+    #     build (run1399/1471/1472/1473 all died inside cargo's fetch).
+    # Both retired env-delivered designs (GIT_CONFIG_COUNT/KEY_0/VALUE_0,
+    # job-scoped GIT_CONFIG_GLOBAL) must be gone from live lines: this
+    # design replaced them, not joined them.
+    d21b_probe=$(printf '%s' "$live_iw" | grep -n 'git ls-remote' | head -n 1 | cut -d: -f1)
+    d21b_order=""
+    if [ -n "$d21b_probe" ] && [ -n "$d21_bld" ] && [ "$d21b_probe" -lt "$d21_bld" ]; then
+        d21b_order="${d21b_probe}<${d21_bld}"
+    fi
+    if printf '%s' "$live_iw" | grep -qE 'git[[:space:]]+config[[:space:]]+--global' \
+       && printf '%s' "$live_iw" | grep -qE 'url\."https://x-access-token:\$\{\{[[:space:]]*secrets\.PERMA_CRYPTO_TOKEN[[:space:]]*\}\}@git\.patchnotes\.com/ai-bots/perma-crypto"\.insteadOf' \
+       && printf '%s' "$live_iw" | grep -qE 'export[[:space:]]+GIT_TERMINAL_PROMPT=0' \
+       && printf '%s' "$live_iw" | grep -qE 'CARGO_NET_GIT_FETCH_WITH_CLI:.*true' \
+       && [ -n "$d21b_order" ] \
+       && ! printf '%s' "$live_iw" | grep -qE 'GIT_CONFIG_(COUNT|GLOBAL)'; then
+        ok "D21b ios.yml: ci.yml-proven insteadOf rewrite into default \$HOME/.gitconfig + shell-local GIT_TERMINAL_PROMPT=0 + git-CLI fetch + early ls-remote probe at the locked rev ($d21b_order; env-delivered designs retired)"
+    else
+        bad "D21b ios.yml: insteadOf rewrite into \$HOME/.gitconfig + export GIT_TERMINAL_PROMPT=0 + CARGO_NET_GIT_FETCH_WITH_CLI + early ls-remote probe before make, no live GIT_CONFIG_* (probe=$d21b_probe order=${d21b_order:-none})"
+    fi
+
+    # D22: the $HOME/.gitconfig write is BOUNDED at both ends — the macOS
+    # runner's HOME (/Users/gitea-runner) PERSISTS across runs, so the
+    # token must not outlive the build. Bounded:
+    #   * PRE-CLEAN: the wiring step `rm -f "$HOME/.gitconfig"` BEFORE
+    #     `git config --global` — the dedicated runner keeps no persistent
+    #     git settings, and pre-clean self-heals a stale/rotated token a
+    #     prior hard crash left behind (its cleanup never ran);
+    #   * GUARANTEED CLEANUP: an `if: always()` step immediately after the
+    #     build and BEFORE publish (publish needs no auth — S3 via rclone)
+    #     deletes $HOME/.gitconfig and asserts no credential file/token
+    #     persists (the live `[ ! -e "$HOME/.gitconfig" ]` proof).
+    # A bare `git config --global` with neither end is a contract failure.
+    d22_rms=$(printf '%s' "$live_iw" | grep -n 'rm -f "$HOME/.gitconfig"' | cut -d: -f1)
+    d22_pre=$(printf '%s\n' "$d22_rms" | head -n 1)
+    d22_post=$(printf '%s\n' "$d22_rms" | tail -n 1)
+    d22_pub=$(printf '%s' "$live_iw" | grep -n 'publish-sidestore.sh' | head -n 1 | cut -d: -f1)
+    d22_ok=1; d22_why=""
+    printf '%s' "$live_iw" | grep -qE 'git[[:space:]]+config[[:space:]]+--global' \
+        || { d22_ok=0; d22_why="${d22_why:+$d22_why }global-write"; }
+    if [ -z "$d22_pre" ] || { [ -n "$d21_wire" ] && [ "$d22_pre" -gt "$d21_wire" ]; }; then
+        d22_ok=0; d22_why="${d22_why:+$d22_why }pre-clean-before-write(pre=${d22_pre:-none} wire=${d21_wire:-none})"
+    fi
+    if [ -z "$d22_post" ] || { [ -n "$d21_bld" ] && [ "$d22_post" -lt "$d21_bld" ]; }; then
+        d22_ok=0; d22_why="${d22_why:+$d22_why }cleanup-after-build(post=${d22_post:-none} bld=${d21_bld:-none})"
+    fi
+    printf '%s' "$live_iw" | grep -qE 'if:[[:space:]]*always\(\)' \
+        || { d22_ok=0; d22_why="${d22_why:+$d22_why }always"; }
+    printf '%s' "$live_iw" | grep -qF '[ ! -e "$HOME/.gitconfig" ]' \
+        || { d22_ok=0; d22_why="${d22_why:+$d22_why }no-persist-proof"; }
+    if [ -n "$d22_post" ] && [ -n "$d22_pub" ] && [ "$d22_post" -gt "$d22_pub" ]; then
+        d22_ok=0; d22_why="${d22_why:+$d22_why }cleanup-before-publish(post=$d22_post pub=$d22_pub)"
+    fi
+    if [ "$d22_ok" -eq 1 ]; then
+        ok "D22 ios.yml: bounded \$HOME/.gitconfig lifecycle — pre-clean before the write + if:always() cleanup after the build, before publish, asserting no credential file/token persists"
+    else
+        bad "D22 ios.yml: bounded \$HOME/.gitconfig lifecycle (missing:$d22_why)"
+    fi
+
+    # D23: the macOS SideStore lane never resolves Consul-only DNS.
+    # run1029/job1474: the lane consumed vars.SHIFU_S3_ENDPOINT =
+    # http://minio.service.consul:9000 — a Consul-only name Axlotl (the
+    # mac runner, 10.2.0.14) cannot resolve, so publish died. The lane's
+    # env must carry its reachable endpoint as a LITERAL: http://<IP>:<port>
+    # (10.1.0.20 = pi5-1, minio's current host — minio.nomad pins no node,
+    # port 9000 static). The dind/release convention (vars.SHIFU_S3_ENDPOINT,
+    # release.yml) stays UNCHANGED there — in-cluster lanes resolve Consul
+    # DNS — so the vars form must be absent from THIS workflow's live lines.
+    d23_ep=$(printf '%s' "$live_iw" | grep -E '^[[:space:]]*SHIFU_S3_ENDPOINT:' | head -n 1 | sed 's/^[[:space:]]*//')
+    if printf '%s' "$d23_ep" | grep -qE '^SHIFU_S3_ENDPOINT:[[:space:]]*http://[0-9]+(\.[0-9]+){3}:[0-9]+$'; then
+        ok "D23a ios.yml: SHIFU_S3_ENDPOINT is a literal reachable IP endpoint ($d23_ep)"
+    else
+        bad "D23a ios.yml: SHIFU_S3_ENDPOINT is a literal reachable IP endpoint (live line: '${d23_ep:-none}' — want http://<ip>:<port>)"
+    fi
+    if printf '%s' "$live_iw" | grep -qF 'vars.SHIFU_S3_ENDPOINT'; then
+        bad "D23b ios.yml: no live vars.SHIFU_S3_ENDPOINT (Consul-only DNS is unresolvable on the mac runner — the lane needs the literal)"
+    else
+        ok "D23b ios.yml: macOS SideStore lane never uses Consul-only DNS (no live vars.SHIFU_S3_ENDPOINT)"
     fi
 fi
 
