@@ -26,6 +26,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +40,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use perma_crypto::v1;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -429,6 +431,8 @@ pub struct TestRelay {
     pub tmp: tempfile::TempDir,
     cfg: peakbot_relay::config::Config,
     http: reqwest::Client,
+    /// Kept so `restart()` re-serves with the same sender (the gate survives).
+    push: Option<Arc<dyn peakbot_relay::PushSender>>,
 }
 
 impl TestRelay {
@@ -473,6 +477,41 @@ impl TestRelay {
     }
 
     pub async fn spawn_idp_scheme(idp: FakeIdp, app_scheme: Option<String>) -> Self {
+        Self::spawn_idp_scheme_push(idp, app_scheme, None, None).await
+    }
+
+    /// Relay with an injected fake `PushSender` (push-notify slice): the push
+    /// routes are gated on a configured sender, so every push test spawns this
+    /// way and gets the recording fake back.
+    pub async fn spawn_with_push() -> (Self, FakePushSender) {
+        let sender = FakePushSender::new();
+        let t = Self::spawn_idp_scheme_push(
+            FakeIdp::spawn(false).await,
+            None,
+            Some(Arc::new(sender.clone()) as Arc<dyn peakbot_relay::PushSender>),
+            None,
+        )
+        .await;
+        (t, sender)
+    }
+
+    /// Relay wired with the REAL `FcmPushSender` (push-sender slice):
+    /// `cfg.fcm` is set and NO sender is injected, so `serve_with_push`
+    /// constructs the real sender from `cfg.fcm` — the production wiring.
+    /// The synthetic credentials' `token_uri` points the sender's OAuth side
+    /// at the caller's fake; the FCM side uses the production constant base.
+    pub async fn spawn_with_fcm(creds_json: &str) -> Self {
+        let fcm = peakbot_relay::config::FcmCredentials::from_json(creds_json)
+            .expect("valid synthetic credentials");
+        Self::spawn_idp_scheme_push(FakeIdp::spawn(false).await, None, None, Some(fcm)).await
+    }
+
+    async fn spawn_idp_scheme_push(
+        idp: FakeIdp,
+        app_scheme: Option<String>,
+        push: Option<Arc<dyn peakbot_relay::PushSender>>,
+        fcm: Option<peakbot_relay::config::FcmCredentials>,
+    ) -> Self {
         Self::raise_fd_limit();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -491,9 +530,10 @@ impl TestRelay {
                 client_id: peakbot_relay::config::ClientId(idp.client_id.clone()),
                 client_secret: peakbot_relay::config::ClientSecret::new(idp.client_secret.clone()),
             }],
+            fcm,
         };
         let relay = Some(
-            peakbot_relay::serve(cfg.clone(), listener)
+            peakbot_relay::serve_with_push(cfg.clone(), listener, push.clone())
                 .await
                 .expect("serve"),
         );
@@ -507,6 +547,7 @@ impl TestRelay {
             tmp,
             cfg,
             http,
+            push,
         }
     }
 
@@ -566,7 +607,7 @@ impl TestRelay {
         let mut cfg = self.cfg.clone();
         cfg.bind = addr;
         self.relay = Some(
-            peakbot_relay::serve(cfg, listener)
+            peakbot_relay::serve_with_push(cfg, listener, self.push.clone())
                 .await
                 .expect("serve after restart"),
         );
@@ -697,6 +738,23 @@ impl TestRelay {
         req.send().await.unwrap()
     }
 
+    /// `POST /push/notify` — empty-body-only: `None` sends no body at all
+    /// (the accepted shape), `Some(_)` any nonempty body (→ 400).
+    pub async fn push_notify(
+        &self,
+        bearer: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> reqwest::Response {
+        let mut req = self.http.post(format!("{}/push/notify", self.url()));
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        if let Some(tok) = bearer {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        req.send().await.unwrap()
+    }
+
     /// `GET /oidc/callback?code&state` (raw, for single-use-state tests).
     pub async fn http_get_callback(&self, code: &str, state: &str) -> reqwest::Response {
         self.http
@@ -781,6 +839,92 @@ impl Callback {
             error,
             device_state,
         }
+    }
+}
+
+// ------------------------------------------------------------- FakePushSender
+
+/// One observed sender call. The trait takes **only** `(account, token)` —
+/// the compile-time shape IS the contract: no conversation metadata exists
+/// on the sender for it to leak.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushCall {
+    pub account: i64,
+    pub token: String,
+}
+
+/// Fake `PushSender` (push-notify slice): records every call, signals each
+/// through an unbounded channel (the deterministic barrier — no sleeps), and
+/// can fail on demand (notify answers 204 either way). This pass has no real
+/// OAuth/FCM sender; the real one arrives with the HTTP-sender tests.
+#[derive(Clone)]
+pub struct FakePushSender {
+    calls: Arc<Mutex<Vec<PushCall>>>,
+    signal: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<PushCall>>>,
+    tx: mpsc::UnboundedSender<PushCall>,
+    fail: Arc<AtomicBool>,
+}
+
+impl FakePushSender {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            signal: Arc::new(tokio::sync::Mutex::new(rx)),
+            tx,
+            fail: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Every call from now on fails (notify still answers 204).
+    pub fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, Ordering::SeqCst);
+    }
+
+    /// All calls recorded so far.
+    pub fn calls(&self) -> Vec<PushCall> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// The next observed call; 5 s timeout = failure (harness convention).
+    pub async fn next_call(&self) -> PushCall {
+        let mut rx = self.signal.lock().await;
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("next_call: 5 s timeout — the sender was not called")
+            .expect("sender channel closed")
+    }
+
+    /// Assert no further call arrives — the no-retry / no-replay pin.
+    pub async fn expect_no_more_calls(&self) {
+        let mut rx = self.signal.lock().await;
+        if let Ok(call) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+            panic!("unexpected extra sender call: {call:?}");
+        }
+    }
+}
+
+impl peakbot_relay::PushSender for FakePushSender {
+    fn send<'a>(
+        &'a self,
+        account: peakbot_relay::store::AccountId,
+        token: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), peakbot_relay::PushError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let call = PushCall {
+                account,
+                token: token.to_string(),
+            };
+            self.calls.lock().unwrap().push(call.clone());
+            let _ = self.tx.send(call);
+            if self.fail.load(Ordering::SeqCst) {
+                Err(peakbot_relay::PushError("fake sender failure".to_string()))
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 

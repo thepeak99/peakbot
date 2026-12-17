@@ -42,6 +42,7 @@ async fn build_app_allows_custom_routes() {
             client_id: peakbot_relay::config::ClientId(idp.client_id.clone()),
             client_secret: peakbot_relay::config::ClientSecret::new(idp.client_secret.clone()),
         }],
+        fcm: None,
     };
 
     // build_app(cfg) returns (Router, RelayHandle) — the caller owns serving.

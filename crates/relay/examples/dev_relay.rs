@@ -597,6 +597,7 @@ async fn run_tls(host: &str, port: u16) -> Result<()> {
                 "s3cret-client-secret-value".to_string(),
             ),
         }],
+        fcm: None,
     };
 
     // Build the relay app with the build_app seam so we can add the FakeIdp
@@ -699,6 +700,7 @@ async fn main() {
                     "s3cret-client-secret-value".to_string(),
                 ),
             }],
+            fcm: None,
         };
 
         let listener = tokio::net::TcpListener::bind(cfg.bind).await.unwrap();

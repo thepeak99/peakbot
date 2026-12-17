@@ -525,6 +525,7 @@ async fn discovery_non_loopback_http_rejected_even_with_loopback_origin() {
             client_id: peakbot_relay::config::ClientId(idp.client_id.clone()),
             client_secret: peakbot_relay::config::ClientSecret::new(idp.client_secret.clone()),
         }],
+        fcm: None,
     };
     let handle = peakbot_relay::serve(cfg, listener).await.expect("serve");
     let http = reqwest::Client::builder()
@@ -574,6 +575,7 @@ async fn https_origin_accepts_loopback_http_endpoint() {
             client_id: peakbot_relay::config::ClientId(idp.client_id.clone()),
             client_secret: peakbot_relay::config::ClientSecret::new(idp.client_secret.clone()),
         }],
+        fcm: None,
     };
     let handle = peakbot_relay::serve(cfg, listener).await.expect("serve");
     let http = reqwest::Client::builder()

@@ -30,5 +30,7 @@ pub const MAX_PUSH_TOKENS_PER_ACCOUNT: usize = 10;
 /// generous boundary with headroom for future token formats (today's run
 /// ~163 chars), not a charset claim.
 pub const MAX_PUSH_TOKEN_LEN: usize = 4096;
+/// Accepted `POST /push/notify` requests per account, fixed 60 s window.
+pub const PUSH_NOTIFY_PER_MINUTE: usize = 20;
 /// Per-IdP-request timeout (design §5.6).
 pub const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
