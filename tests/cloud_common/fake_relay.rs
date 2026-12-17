@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::devices::b64url;
 use axum::{
@@ -32,6 +32,17 @@ use tokio::task::JoinHandle;
 
 /// A stored letter: (from, letter_id, sealed).
 type Mail = (DeviceId, LetterId, Vec<u8>);
+
+/// One `POST|DELETE /push/token` arrival, as the client serialized it.
+#[derive(Debug, Clone)]
+pub struct PushRequest {
+    pub method: String,
+    pub path: String,
+    /// Raw `Authorization` header value (e.g. `Bearer xyz`), if present.
+    pub authorization: Option<String>,
+    /// Parsed JSON body; `None` when the body was not valid JSON.
+    pub body: Option<serde_json::Value>,
+}
 
 /// One in-flight `/login` flow (relay-design §4.1).
 struct Flow {
@@ -82,6 +93,16 @@ struct Inner {
     fail_logout: AtomicBool,
     // The relay origin string (Hello tbs input); set at spawn.
     origin: std::sync::Mutex<Option<String>>,
+    /// Every `/push/token` arrival, in arrival order (incl. held ones).
+    push_requests: std::sync::Mutex<Vec<PushRequest>>,
+    /// Total `/push/token` arrivals ever (zero-hit assertions read this).
+    push_hits: AtomicUsize,
+    /// The status `/push/token` answers (default 204); per-test 401/409/500.
+    push_status: AtomicUsize,
+    /// When set, `/push/token` handlers block until `release_push()`
+    /// (the 5 s timeout contract).
+    push_hold: AtomicBool,
+    push_release: tokio::sync::Notify,
 }
 
 impl Inner {
@@ -183,6 +204,11 @@ impl FakeRelay {
             conflicts: std::sync::atomic::AtomicU32::new(0),
             fail_logout: AtomicBool::new(false),
             origin: std::sync::Mutex::new(None),
+            push_requests: Default::default(),
+            push_hits: AtomicUsize::new(0),
+            push_status: AtomicUsize::new(204),
+            push_hold: AtomicBool::new(false),
+            push_release: tokio::sync::Notify::new(),
         });
         let app = router(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -284,6 +310,37 @@ impl FakeRelay {
         self.inner.fail_logout.store(on, Ordering::SeqCst);
     }
 
+    /// Total `/push/token` arrivals ever (zero-hit assertions read this).
+    pub fn push_hits(&self) -> usize {
+        self.inner.push_hits.load(Ordering::SeqCst)
+    }
+
+    /// Every `/push/token` arrival, in arrival order (incl. held ones).
+    pub fn push_requests(&self) -> Vec<PushRequest> {
+        self.inner
+            .push_requests
+            .lock()
+            .expect("push_requests")
+            .clone()
+    }
+
+    /// The status `/push/token` answers (default 204).
+    pub fn set_push_status(&self, code: u16) {
+        self.inner
+            .push_status
+            .store(code as usize, Ordering::SeqCst);
+    }
+
+    /// Hold every subsequent `/push/token` request until `release_push()`.
+    pub fn hold_push(&self) {
+        self.inner.push_hold.store(true, Ordering::SeqCst);
+    }
+
+    /// Release the held `/push/token` handler.
+    pub fn release_push(&self) {
+        self.inner.push_release.notify_waiters();
+    }
+
     /// Revoke a token (the 401 → `LoggedOut{Expired}` test).
     pub fn revoke_token(&self, token: &str) {
         self.inner.tokens.lock().expect("tokens").remove(token);
@@ -383,6 +440,12 @@ fn router(inner: Arc<Inner>) -> Router {
         .route("/token", post(token_redeem))
         .route("/ws", get(ws_upgrade))
         .route("/logout", post(logout))
+        .route(
+            "/push/token",
+            axum::routing::MethodRouter::new()
+                .post(push_token)
+                .delete(push_token),
+        )
         .with_state(inner)
 }
 
@@ -501,6 +564,41 @@ async fn logout(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> StatusCo
         }
         None => StatusCode::UNAUTHORIZED,
     }
+}
+
+/// `POST|DELETE /push/token` — records (method, path, Authorization, JSON
+/// body) on arrival, then answers `push_status` (default 204). Held while
+/// `push_hold` is set, so the client's 5 s timeout is testable.
+async fn push_token(
+    State(inner): State<Arc<Inner>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    inner.push_hits.fetch_add(1, Ordering::SeqCst);
+    let bytes = axum::body::to_bytes(body, 16 * 1024)
+        .await
+        .unwrap_or_default();
+    let req = PushRequest {
+        method: method.as_str().to_string(),
+        path: uri.path().to_string(),
+        authorization: headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        body: serde_json::from_slice(&bytes).ok(),
+    };
+    inner.push_requests.lock().expect("push_requests").push(req);
+    if inner.push_hold.load(Ordering::SeqCst) {
+        inner.push_release.notified().await;
+    }
+    let status = inner.push_status.load(Ordering::SeqCst) as u16;
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NO_CONTENT);
+    if status == StatusCode::NO_CONTENT {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    (status, axum::body::Body::empty()).into_response()
 }
 
 // ── WebSocket ──────────────────────────────────────────────────────────────
