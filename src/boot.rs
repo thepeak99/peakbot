@@ -388,10 +388,13 @@ mod tests {
         .expect("fixture config must parse")
     }
 
-    /// T-B1 — the config key is the boot switch for the process-wide
-    /// channel: off ⇒ no channel at all; default ⇒ channel present.
+    /// T-B1 → ALWAYS-CHANNEL (turn-end push): the config key gates the SSE
+    /// FEED, not the channel. Boot builds the turn-end channel for EVERY
+    /// notification setting — the push forwarder consumes it even when
+    /// `general.notifications.enabled: false` keeps `/api/notify/stream` at
+    /// 404. (RED until the implementation PR makes `turn_ends` non-optional.)
     #[test]
-    fn session_deps_has_no_channel_when_disabled() {
+    fn session_deps_builds_the_channel_for_every_notification_setting() {
         let base = |enabled: Option<bool>| {
             session_deps(
                 config_with_notifications(enabled),
@@ -403,17 +406,12 @@ mod tests {
             )
         };
 
-        assert!(
-            base(None).turn_ends.is_some(),
-            "the default config (notifications enabled: true) must build the channel"
-        );
-        assert!(
-            base(Some(true)).turn_ends.is_some(),
-            "enabled: true must build the channel"
-        );
-        assert!(
-            base(Some(false)).turn_ends.is_none(),
-            "enabled: false must mean no channel (disabled ⇒ not emittable)"
-        );
+        for enabled in [None, Some(true), Some(false)] {
+            assert!(
+                base(enabled).turn_ends.is_some(),
+                "notifications {enabled:?} must STILL build the channel — \
+                 the push forwarder consumes it independently of the SSE feed"
+            );
+        }
     }
 }
