@@ -312,9 +312,8 @@ mod tests {
         // presence: the always-channel design (turn-end push) keeps the
         // channel even when notifications are off — the push forwarder
         // consumes it — and the router merge keys off the config. Built
-        // through `boot::session_deps` so this test survives the field-type
-        // change untouched (today the boot path also yields no channel, so
-        // the 404 holds in both eras).
+        // through `boot::session_deps` (the real boot path) so this test
+        // pins the config gate, era-independent.
         let (addr, _) = spawn(disabled_deps(), "s3cret").await;
         let resp = open_stream(addr).await;
         assert_eq!(

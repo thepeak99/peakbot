@@ -48,9 +48,11 @@ impl LocalCore {
         let boot_cwd = std::env::current_dir().unwrap_or_default();
         let session = load_session(&config_dir, &boot_cwd)?;
         // PR-C §B: the phone is controller-only — CloudLink yes (with its
-        // own identity), CloudServe never (`inbound = None`, B8).
-        let cloud_config = match &session {
-            WebSession::Ready(deps) => Some(deps.config.clone()),
+        // own identity), CloudServe never (`inbound = None`, B8). Cloned
+        // BEFORE `web_boot` moves the session — the push forwarder needs
+        // the turn-end sender too.
+        let cloud_boot = match &session {
+            WebSession::Ready(deps) => Some((deps.config.clone(), deps.turn_ends.clone())),
             WebSession::NeedsSetup { .. } => None,
         };
         let mut cloud = None;
@@ -69,7 +71,7 @@ impl LocalCore {
             },
             session,
         )?;
-        if let Some(config) = cloud_config
+        if let Some((config, turn_ends)) = cloud_boot
             && let Some(handle) = {
                 let (store, callback) = match keystore {
                     Some(ks) => (
@@ -94,7 +96,10 @@ impl LocalCore {
             }
         {
             cloud = Some(handle.clone());
-            ui = ui.with_cloud(Some(handle));
+            ui = ui.with_cloud(Some(handle.clone()));
+            // Turn-end push: ONE detached consumer task (the JoinHandle is
+            // dropped on purpose; shutdown is channel Closed / process exit).
+            crate::boot::spawn_push_forwarder(&config, &turn_ends, Some(&handle));
         }
         Ok(LocalCore {
             router: ui.router(),

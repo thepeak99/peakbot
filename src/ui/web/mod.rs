@@ -486,10 +486,15 @@ impl WebUi {
             app = app.merge(conversations::router(self.ws_state.clone()));
         }
 
-        // The turn-end feed (PR-B §6.1): token-gated; absent (→ the
+        // The turn-end feed (PR-B §6.1): token-gated; the GATE is
+        // `general.notifications.enabled`, not the channel — boot always
+        // builds the channel (the push forwarder consumes it
+        // independently), so the merge keys off the config. Absent (→ the
         // `/api/*` 404) when notifications are off or in needs_setup mode.
-        if let Some(tx) = self.deps.as_ref().and_then(|d| d.turn_ends.clone()) {
-            app = app.merge(notify::router(tx));
+        if let Some(deps) = self.deps.as_ref()
+            && deps.config.general.notifications.enabled
+        {
+            app = app.merge(notify::router(deps.turn_ends.clone()));
         }
 
         // The Cloud Mode API (p3-design §H): inside the token layer, in both

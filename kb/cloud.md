@@ -8,7 +8,7 @@
 
 ## Summary
 
-Cloud Mode joins this PeakBot to a relay account so its devices can pair and forward conversations. It is enabled by a `general.cloud` block (`relay` + `ca`), absent means off, and the change is restart-only. The client is one `CloudLink` actor that owns the relay socket, the verified device chain, and every peer session; the web API and SPA talk to it through `CloudHandle`. This file owns the client side — config, cloud-first boot, secrets, enrollment, the `/api/cloud/*` surface, and transport policy. The wire protocol and relay server are in `cloud-relay.md`; the trust model is in `security.md`.
+Cloud Mode joins this PeakBot to a relay account so its devices can pair and forward conversations. It is enabled by a `general.cloud` block (`relay` + `ca`, plus the opt-in `push` flag), absent means off, and the change is restart-only. The client is one `CloudLink` actor that owns the relay socket, the verified device chain, and every peer session; the web API and SPA talk to it through `CloudHandle`. This file owns the client side — config, cloud-first boot, secrets, enrollment, the `/api/cloud/*` surface, and transport policy. The wire protocol and relay server are in `cloud-relay.md`; the trust model is in `security.md`.
 
 ---
 
@@ -19,10 +19,12 @@ general:
   cloud:
     relay: https://relay.example.com
     ca: system            # or sha256:<64 lower hex>
+    push: true            # opt-in turn-end push forwarder (default false)
 ```
 
 - `CloudDef` uses `deny_unknown_fields`; there is no `enabled: false` — delete the block to disable (`src/cloud/config.rs`).
 - `relay` + `ca` reuse the remote-profile `parse_endpoint` rules exactly (https + explicit trust, or loopback plaintext). Errors are keyed `general.cloud.relay` / `general.cloud.ca`.
+- `push: true` (default false) is the explicit per-server opt-in for the turn-end push forwarder: `boot::spawn_push_forwarder` spawns the ONE detached sequential consumer (`src/cloud/push_forwarder.rs`) that sends one bounded, empty-body `POST /push/notify` per real turn end (`CloudHandle::push_notify` — Bearer session token, Active-only gate, 5 s whole-send timeout, any 2xx, no retry). It is independent of the local `general.notifications` SSE feed: the turn-end channel is ALWAYS built at boot, and the feed's 404 gate is the config, not the channel. Off ⇒ zero turn-timing requests (privacy + bandwidth); request failures are best-effort (warn, never delay/fail a turn). Boot-only — no Settings UI, no reload path.
 - `boot_cloud` spawns the process-wide actor when the block exists and publishes it via `cloud::set_boot_handle`; absent ⇒ the web API answers `404 {"error":"cloud_disabled"}` (`src/boot.rs:277`).
 - `general.cloud` is **restart-only** (`config.md` reload table).
 

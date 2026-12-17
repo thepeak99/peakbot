@@ -133,15 +133,12 @@ pub fn session_deps_in(
     uploads_root: PathBuf,
 ) -> Arc<SessionDeps> {
     let uploads = UploadStore::new(uploads_root, config.general.uploads);
-    // Boot-only: the turn-end channel is process-wide and built once
-    // (notify PR-B §7.6) — `None` iff `general.notifications.enabled`
-    // is false, so "disabled but still emitting" cannot exist. Derived
-    // before `config` moves into the Arc.
-    let turn_ends = config
-        .general
-        .notifications
-        .enabled
-        .then(crate::notify::turn_end_channel);
+    // Boot-only: the turn-end channel is process-wide and built ONCE, for
+    // EVERY notification setting — the SSE feed's gate is
+    // `general.notifications.enabled` (config, in the router merge), while
+    // the channel itself also feeds the push forwarder (always-channel).
+    // Derived before `config` moves into the Arc.
+    let turn_ends = crate::notify::turn_end_channel();
     Arc::new(SessionDeps {
         storage: conversation_storage(&config),
         config: Arc::new(config),
@@ -326,6 +323,28 @@ pub fn boot_cloud_with_callback(
     Some(handle)
 }
 
+/// Turn-end push forwarder: spawn the ONE detached sequential consumer that
+/// turns every real turn end into one bounded empty-body `POST /push/notify`.
+/// `Some` only when `general.cloud.push` is true (explicit per-server opt-in,
+/// default OFF ⇒ zero turn-timing requests) AND a `CloudHandle` exists. The
+/// returned `JoinHandle` is meant to be dropped — the task detaches; shutdown
+/// is the channel closing (`Closed`) or process exit.
+pub fn spawn_push_forwarder(
+    config: &Config,
+    turn_ends: &crate::notify::TurnEndTx,
+    cloud: Option<&crate::cloud::CloudHandle>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let handle = cloud?;
+    if !config.general.cloud.as_ref().is_some_and(|c| c.push) {
+        return None;
+    }
+    let rx = turn_ends.subscribe();
+    Some(tokio::spawn(crate::cloud::push_forwarder::run(
+        handle.clone(),
+        rx,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,9 +409,10 @@ mod tests {
 
     /// T-B1 → ALWAYS-CHANNEL (turn-end push): the config key gates the SSE
     /// FEED, not the channel. Boot builds the turn-end channel for EVERY
-    /// notification setting — the push forwarder consumes it even when
-    /// `general.notifications.enabled: false` keeps `/api/notify/stream` at
-    /// 404. (RED until the implementation PR makes `turn_ends` non-optional.)
+    /// notification setting — `turn_ends` is non-optional, so this pins
+    /// that it is a LIVE, delivering feed the push forwarder can consume
+    /// even when `general.notifications.enabled: false` keeps
+    /// `/api/notify/stream` at 404.
     #[test]
     fn session_deps_builds_the_channel_for_every_notification_setting() {
         let base = |enabled: Option<bool>| {
@@ -407,9 +427,20 @@ mod tests {
         };
 
         for enabled in [None, Some(true), Some(false)] {
+            let deps = base(enabled);
+            let mut rx = deps.turn_ends.subscribe();
+            deps.turn_ends
+                .send(crate::notify::TurnEnd {
+                    convo: uuid::Uuid::new_v4(),
+                    title: None,
+                    outcome: crate::notify::TurnOutcome::Ok,
+                    source: crate::notify::TurnSource::User,
+                    ts: 0,
+                })
+                .expect("our own subscription is a receiver");
             assert!(
-                base(enabled).turn_ends.is_some(),
-                "notifications {enabled:?} must STILL build the channel — \
+                rx.try_recv().is_ok(),
+                "notifications {enabled:?} must STILL build a live channel — \
                  the push forwarder consumes it independently of the SSE feed"
             );
         }

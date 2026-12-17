@@ -9,14 +9,10 @@
 //! failures never delay/fail turns. No queue/replay/receipts/persistent
 //! socket/UI/rich payload.
 //!
-//! **RED today by compile error** — the three new seams do not exist yet,
-//! exactly like `cloud_push_tests.rs` was before its implementation PR:
-//! - `peakbot::cloud::config::CloudDef` has no `push: bool` field
-//!   (default-false opt-in) — config tests below read `.push`;
-//! - `peakbot::boot::spawn_push_forwarder` does not exist — the spawn gate
-//!   tests call it;
-//! - `CloudHandle::push_notify` does not exist — the wire/auth/timeout/
-//!   gate tests call it.
+//! **GREEN by the implementation slice** — the three seams these tests pin
+//! now exist (`CloudDef.push`, `boot::spawn_push_forwarder`,
+//! `CloudHandle::push_notify`), exactly like `cloud_push_tests.rs` after
+//! its implementation PR.
 //!
 //! Seams under test (PM criteria + Architect's locked design):
 //! - `CloudDef.push` — `#[serde(default)] bool`, NO `CloudConfig.push`, no
@@ -211,10 +207,7 @@ async fn forwarder(n: u8, name: &str) -> Fwd {
     let config = fixture(Some(true), Some(&cloud_block(&fake.origin(), Some(true))));
     let deps = deps_for(config);
     // ALWAYS-CHANNEL: boot builds the channel for every notification setting.
-    let turn_ends = deps
-        .turn_ends
-        .clone()
-        .expect("boot builds the channel (always-channel design)");
+    let turn_ends = deps.turn_ends.clone();
     let fwd = spawn_push_forwarder(&deps.config, &turn_ends, Some(&dev.handle))
         .expect("push: true + handle ⇒ the consumer task");
     let session = create_session(&deps, None).expect("create_session");
@@ -400,7 +393,7 @@ async fn push_off_forwards_nothing_on_turn_end() {
     let dev = rig::spawn_device(2, "Off", &fake, None);
     let config = fixture(Some(true), Some(&cloud_block(&fake.origin(), Some(false))));
     let deps = deps_for(config);
-    let turn_ends = deps.turn_ends.clone().expect("boot builds the channel");
+    let turn_ends = deps.turn_ends.clone();
     assert!(
         spawn_push_forwarder(&deps.config, &turn_ends, Some(&dev.handle)).is_none(),
         "push off ⇒ no task"
@@ -426,10 +419,8 @@ async fn notifications_disabled_plus_push_on_still_forwards_one_notify() {
     // consumes it: one turn end ⇒ exactly one notify request.
     let config = fixture(Some(false), Some(&cloud_block(&fake.origin(), Some(true))));
     let deps = deps_for(config);
-    let turn_ends = deps
-        .turn_ends
-        .clone()
-        .expect("ALWAYS-CHANNEL: boot builds the channel even with notifications off");
+    // ALWAYS-CHANNEL: boot builds the channel even with notifications off.
+    let turn_ends = deps.turn_ends.clone();
     let fwd = spawn_push_forwarder(&deps.config, &turn_ends, Some(&dev.handle))
         .expect("push: true + handle ⇒ a consumer task");
     let session = create_session(&deps, None).expect("create_session");
@@ -446,7 +437,7 @@ async fn notifications_disabled_plus_push_on_still_forwards_one_notify() {
         0,
         "empty body — no content crosses the boundary"
     );
-    let _ = fwd;
+    drop(fwd); // the consumer task detaches — dropping the JoinHandle is intentional
 }
 
 // ── wire / auth: POST /push/notify ───────────────────────────────────────────
@@ -787,8 +778,7 @@ async fn forwarder_task_exits_when_every_sender_drops() {
 
     let joined = tokio::time::timeout(Duration::from_secs(5), fwd)
         .await
-        .expect("the task must exit once the channel closes")
-        .expect("join the task");
+        .expect("the task must exit once the channel closes");
     assert!(
         joined.is_ok(),
         "a clean return on Closed, not a panic: {joined:?}"
