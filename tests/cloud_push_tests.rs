@@ -11,10 +11,12 @@
 //! - `PushToken::parse` — rejects empty/blank/control chars and > 4096
 //!   CHARS (matching relay PR #524, not bytes); accepts visible Unicode;
 //!   no invented charset. Debug redacts the secret (§C pattern).
-//! - `push_op(cloud_active, enabled, permission_granted, token)` — pure:
-//!   inactive/no token ⇒ `None` (no persisted pending state, no queue);
-//!   active + token + enabled + granted ⇒ `Register`; active + token +
-//!   (!enabled || !granted) ⇒ `Unregister`.
+//! - `push_op(cloud_active, enabled, permission_granted, token:
+//!   Option<&PushToken>)` — pure, BORROWS the token (PushToken is not
+//!   Clone): inactive/no token ⇒ `None` (no persisted pending state, no
+//!   queue); active + token + enabled + granted ⇒ `Register`; active +
+//!   token + (!enabled || !granted) ⇒ `Unregister`. One parse serves the
+//!   decision AND the push_register/push_unregister wire call.
 //! - `CloudHandle::push_register` / `push_unregister` — only while
 //!   `Active`; load the `SessionToken` via the `SeedStore`; POST/DELETE
 //!   `{origin}/push/token` through the existing CA-pinned `RelayHttp`;
@@ -37,6 +39,7 @@
 //!   push_op_active_enabled_and_granted_is_register        op: Register
 //!   push_op_disabled_or_ungranted_is_unregister           op: Unregister
 //!   push_op_full_truth_table                              op: all 16 combos
+//!   push_op_borrows_one_parsed_token_decision_and_wire    parse-once ownership
 //!   push_register_posts_to_push_token_with_bearer_and_exact_json  HTTP wire
 //!   push_unregister_sends_delete_with_bearer_and_exact_json       HTTP wire
 //!   push_register_accepts_any_2xx_status                  any 2xx = success
@@ -233,9 +236,10 @@ fn push_token_debug_redacts_the_secret() {
 
 #[test]
 fn push_op_inactive_always_none_even_with_token() {
+    let tok = token();
     for (enabled, granted) in [(false, false), (false, true), (true, false), (true, true)] {
         assert_eq!(
-            push_op(false, enabled, granted, Some(token())),
+            push_op(false, enabled, granted, Some(&tok)),
             None,
             "inactive cloud ⇒ None (the token is NOT queued)"
         );
@@ -260,8 +264,9 @@ fn push_op_active_without_token_is_none() {
 
 #[test]
 fn push_op_active_enabled_and_granted_is_register() {
+    let tok = token();
     assert_eq!(
-        push_op(true, true, true, Some(token())),
+        push_op(true, true, true, Some(&tok)),
         Some(PushOp::Register),
         "active + token + enabled + granted ⇒ Register"
     );
@@ -269,18 +274,19 @@ fn push_op_active_enabled_and_granted_is_register() {
 
 #[test]
 fn push_op_disabled_or_ungranted_is_unregister() {
+    let tok = token();
     assert_eq!(
-        push_op(true, false, true, Some(token())),
+        push_op(true, false, true, Some(&tok)),
         Some(PushOp::Unregister),
         "toggle off ⇒ Unregister"
     );
     assert_eq!(
-        push_op(true, true, false, Some(token())),
+        push_op(true, true, false, Some(&tok)),
         Some(PushOp::Unregister),
         "permission denied ⇒ Unregister"
     );
     assert_eq!(
-        push_op(true, false, false, Some(token())),
+        push_op(true, false, false, Some(&tok)),
         Some(PushOp::Unregister),
         "both off ⇒ Unregister"
     );
@@ -310,11 +316,53 @@ fn push_op_full_truth_table() {
         (true, true, true, true, Some(PushOp::Register)),
     ];
     for (active, enabled, granted, has_token, want) in rows {
-        let tok = if has_token { Some(token()) } else { None };
+        let tok = token();
+        let arg = if has_token { Some(&tok) } else { None };
         assert_eq!(
-            push_op(active, enabled, granted, tok),
+            push_op(active, enabled, granted, arg),
             want,
             "push_op({active}, {enabled}, {granted}, token={has_token}) must be {want:?}"
+        );
+    }
+}
+
+// ── parse-once ownership (the borrow signature) ────────────────────────────
+
+/// `push_op` must take `Option<&PushToken>` — `PushToken` is deliberately
+/// NOT Clone — so ONE parse serves both the decision and the
+/// `push_register`/`push_unregister` wire call. A by-value signature forces
+/// a second parse (or a Clone that must not exist); this test pins the
+/// borrow end to end: the same parsed token drives the decision AND both
+/// wire calls, verbatim.
+#[tokio::test]
+async fn push_op_borrows_one_parsed_token_decision_and_wire() {
+    let (fake, dev) = active_device(12, "Borrow").await;
+    let tok = token(); // parsed ONCE — reused below, never re-parsed
+
+    // The decision borrows the same parsed token…
+    assert_eq!(
+        push_op(true, true, true, Some(&tok)),
+        Some(PushOp::Register),
+        "active + token + enabled + granted ⇒ Register (borrowed token)"
+    );
+    // …and the wire call takes the same one by reference.
+    dev.handle.push_register(&tok).await.expect("register");
+
+    assert_eq!(
+        push_op(true, false, true, Some(&tok)),
+        Some(PushOp::Unregister),
+        "toggled off ⇒ Unregister (the same borrowed token)"
+    );
+    dev.handle.push_unregister(&tok).await.expect("unregister");
+
+    let reqs = fake.push_requests();
+    assert_eq!(reqs.len(), 2, "one request per call, both with the same token");
+    for r in &reqs {
+        let body = r.body.as_ref().expect("a JSON body");
+        assert_eq!(
+            body,
+            &serde_json::json!({ "token": FCM }),
+            "the same token, verbatim, on every call"
         );
     }
 }

@@ -21,10 +21,27 @@
 #     extras routing
 #   - the peakbot_push channel (IMPORTANCE_DEFAULT, sound null, vibration
 #     off) created in BOTH MainActivity and the service
-#   - the narrow Tauri plugin mobile/src-tauri/src/push_plugin.rs exposing
-#     EXACTLY three commands (getStatus / requestPermission / setEnabled —
-#     either camelCase or snake_case spellings), no token/notification API,
-#     and no `push:` grant in any capability (JS gets nothing direct)
+#   - the Rust bridge mobile/src-tauri/src/push.rs (push_plugin.rs must be
+#     ABSENT): the inline plugin "push" registering the Kotlin plugin
+#     sh.shifu.mobile/PushPlugin, a private PluginHandle calling
+#     run_mobile_plugin(_async) with getStatus/requestPermission/setEnabled,
+#     no plugin invoke_handler and no generate_handler! in push.rs, and
+#     EXACTLY two app commands push_status/push_set_enabled (the native
+#     method names are NOT commands); the sanitized PushStatus carries
+#     enabled+permission and NO token field (the native DTO may hold it
+#     privately)
+#   - the Kotlin gen/android/.../PushPlugin.kt: @TauriPlugin
+#     PushPlugin(activity): Plugin(activity), exactly three @Command methods
+#     with literal camelCase getStatus/requestPermission/setEnabled
+#     (@PermissionCallback is not a command), peakbot_push prefs keys
+#     fcm_token/enabled, no Bearer/relay-URL/upload logic
+#   - capabilities/loopback.json: the four barcode grants + EXACTLY the two
+#     new app-command grants allow-push-status/allow-push-set-enabled; no
+#     `push:` plugin grant anywhere (JS gets nothing direct)
+#   - mobile/src-tauri/build.rs: the AppManifest commands are exactly
+#     push_status/push_set_enabled and there is no InlinedPlugin; lib.rs
+#     carries mod push + the cfg-gated push::init + a generate_handler list
+#     with exactly those two commands
 #   - gen/android/.gitignore: app/google-services.json ignored + untracked;
 #     no service-account JSON or private_key content tracked anywhere under
 #     mobile/, scripts/, .gitea/
@@ -82,8 +99,13 @@ JAVA_DIR="$GEN/app/src/main/java/sh/shifu/mobile"
 SVC_KT="$JAVA_DIR/PeakBotMessagingService.kt"
 MAIN_KT="$JAVA_DIR/MainActivity.kt"
 RES_DIR="$GEN/app/src/main/res"
-PUSH_RS="$root/mobile/src-tauri/src/push_plugin.rs"
+PUSH_RS="$root/mobile/src-tauri/src/push.rs"
+PUSH_PLUGIN_RS="$root/mobile/src-tauri/src/push_plugin.rs"
+PUSH_KT="$JAVA_DIR/PushPlugin.kt"
+MOBILE_BUILD_RS="$root/mobile/src-tauri/build.rs"
+MOBILE_LIB_RS="$root/mobile/src-tauri/src/lib.rs"
 CAPS_DIR="$root/mobile/src-tauri/capabilities"
+LOOPBACK="$CAPS_DIR/loopback.json"
 GS_REL="mobile/src-tauri/gen/android/app/google-services.json"
 BA="$root/mobile/scripts/build-android.sh"
 SA="$root/mobile/scripts/smoke-android.sh"
@@ -262,34 +284,191 @@ check_channel() {
 check_channel "the service" "$SVC_KT"
 check_channel "MainActivity" "$MAIN_KT"
 
-# ── PushPlugin — narrow Tauri surface, nothing for JS ────────────────────
+# ── PushPlugin.kt — the Kotlin side: three commands, no network ──────────
+
+if [ -f "$PUSH_KT" ]; then
+    ok "push-plugin: PushPlugin.kt exists"
+else
+    bad "push-plugin: PushPlugin.kt exists ($PUSH_KT missing)"
+fi
+if [ -f "$PUSH_KT" ]; then
+    # @TauriPlugin class PushPlugin(activity): Plugin(activity)
+    grep_ok "push-plugin.kt: @TauriPlugin annotation" '@TauriPlugin' "$PUSH_KT"
+    grep_ok "push-plugin.kt: class PushPlugin" 'class PushPlugin' "$PUSH_KT"
+    grep_ok "push-plugin.kt: extends Plugin" ': Plugin' "$PUSH_KT"
+    grep_ok "push-plugin.kt: takes the activity" 'activity' "$PUSH_KT"
+    # EXACTLY three @Command methods — @PermissionCallback is a callback,
+    # NOT a command: a fourth @Command (e.g. a token/notification one, or
+    # the callback itself) fails this count.
+    cmds=$(grep -c '@Command' "$PUSH_KT" 2>/dev/null || true)
+    if [ "$cmds" = "3" ]; then
+        ok "push-plugin.kt: exactly three @Command methods"
+    else
+        bad "push-plugin.kt: exactly three @Command methods (found ${cmds:-0} @Command in $PUSH_KT)"
+    fi
+    # Literal camelCase method names — no snake_case spellings.
+    grep_ok "push-plugin.kt: getStatus command" 'fun getStatus' "$PUSH_KT"
+    grep_ok "push-plugin.kt: requestPermission command" 'fun requestPermission' "$PUSH_KT"
+    grep_ok "push-plugin.kt: setEnabled command" 'fun setEnabled' "$PUSH_KT"
+    grep_bad "push-plugin.kt: no snake_case get_status spelling" 'fun get_status' "$PUSH_KT"
+    grep_bad "push-plugin.kt: no snake_case request_permission spelling" 'fun request_permission' "$PUSH_KT"
+    grep_bad "push-plugin.kt: no snake_case set_enabled spelling" 'fun set_enabled' "$PUSH_KT"
+    # The permission callback exists (it is not one of the three commands).
+    grep_ok "push-plugin.kt: @PermissionCallback callback" '@PermissionCallback' "$PUSH_KT"
+    # The app-private preferences `peakbot_push` — keys `fcm_token`
+    # (written by the service) and `enabled` (owned here).
+    grep_ok "push-plugin.kt: uses the peakbot_push preferences" 'peakbot_push' "$PUSH_KT"
+    grep_ok "push-plugin.kt: reads the fcm_token key" 'fcm_token' "$PUSH_KT"
+    grep_ok "push-plugin.kt: reads the enabled key" '"enabled"' "$PUSH_KT"
+    # No network/relay logic in the plugin — the Rust side owns the relay
+    # calls: no Bearer, no relay URL, no upload.
+    grep_bad "push-plugin.kt: no Bearer token logic" 'Bearer' "$PUSH_KT"
+    grep_bad "push-plugin.kt: no relay URL" 'http' "$PUSH_KT"
+    grep_bad "push-plugin.kt: no upload logic" 'upload' "$PUSH_KT"
+fi
+
+# ── push.rs — the Rust bridge: inline plugin + two app commands ──────────
 
 if [ -f "$PUSH_RS" ]; then
-    ok "push-plugin: push_plugin.rs exists"
+    ok "push-bridge: push.rs exists"
 else
-    bad "push-plugin: push_plugin.rs exists ($PUSH_RS missing)"
+    bad "push-bridge: push.rs exists ($PUSH_RS missing)"
+fi
+# The old single-file shape is gone: the bridge lives in push.rs ONLY.
+if [ -e "$PUSH_PLUGIN_RS" ]; then
+    bad "push-bridge: push_plugin.rs must be ABSENT ($PUSH_PLUGIN_RS exists — move it into push.rs)"
+else
+    ok "push-bridge: push_plugin.rs is absent"
 fi
 if [ -f "$PUSH_RS" ]; then
-    # EXACTLY three commands — no general-purpose notification API, no
-    # token getter. A fourth command (e.g. a token/notification one) fails.
+    # The inline plugin, named "push", registering the Kotlin plugin
+    # sh.shifu.mobile/PushPlugin and keeping a PRIVATE PluginHandle.
+    grep_ok 'push-bridge: inline plugin named "push"' 'Builder::new("push")' "$PUSH_RS"
+    grep_ok "push-bridge: register_android_plugin call" 'register_android_plugin' "$PUSH_RS"
+    grep_ok "push-bridge: registers the sh.shifu.mobile package" '"sh.shifu.mobile"' "$PUSH_RS"
+    grep_ok "push-bridge: registers the PushPlugin class" '"PushPlugin"' "$PUSH_RS"
+    grep_ok "push-bridge: private PluginHandle" 'PluginHandle' "$PUSH_RS"
+    # The three native calls go through run_mobile_plugin(_async) with the
+    # EXACT Kotlin method names.
+    grep_ok "push-bridge: calls run_mobile_plugin" 'run_mobile_plugin' "$PUSH_RS"
+    grep_ok "push-bridge: native call getStatus" '"getStatus"' "$PUSH_RS"
+    grep_ok "push-bridge: native call requestPermission" '"requestPermission"' "$PUSH_RS"
+    grep_ok "push-bridge: native call setEnabled" '"setEnabled"' "$PUSH_RS"
+    # NO plugin-level IPC: no invoke_handler, no generate_handler! here —
+    # JS only ever sees the two app commands below (lib.rs registers them).
+    grep_bad "push-bridge: no plugin invoke_handler" 'invoke_handler' "$PUSH_RS"
+    grep_bad "push-bridge: no generate_handler! in push.rs" 'generate_handler' "$PUSH_RS"
+    # EXACTLY two app commands — push_status and push_set_enabled. The
+    # native method names (getStatus/…) are NOT Rust commands: a third
+    # #[tauri::command] fails this count.
     cmds=$(grep -c '#\[tauri::command\]' "$PUSH_RS" 2>/dev/null || true)
-    if [ "$cmds" = "3" ]; then
-        ok "push-plugin: exactly three tauri commands"
+    if [ "$cmds" = "2" ]; then
+        ok "push-bridge: exactly two tauri commands"
     else
-        bad "push-plugin: exactly three tauri commands (found ${cmds:-0} #[tauri::command] in $PUSH_RS)"
+        bad "push-bridge: exactly two tauri commands (found ${cmds:-0} #[tauri::command] in $PUSH_RS)"
     fi
-    # Both spellings accepted (camelCase per the design, snake_case per the
-    # repo's Rust convention) — the contract is the three operations.
-    grep_ok_any "push-plugin: getStatus command" "$PUSH_RS" 'getStatus' 'get_status'
-    grep_ok_any "push-plugin: requestPermission command" "$PUSH_RS" 'requestPermission' 'request_permission'
-    grep_ok_any "push-plugin: setEnabled command" "$PUSH_RS" 'setEnabled' 'set_enabled'
+    grep_ok "push-bridge: push_status command" 'push_status' "$PUSH_RS"
+    grep_ok "push-bridge: push_set_enabled command" 'push_set_enabled' "$PUSH_RS"
+    # The sanitized PushStatus (what JS sees): enabled + permission, and
+    # NO token field — the token may ride only in a private native DTO.
+    ps_block=$(sed -n '/struct PushStatus/,/^}/p' "$PUSH_RS" 2>/dev/null)
+    if [ -z "$ps_block" ]; then
+        bad "push-bridge: PushStatus struct exists (no 'struct PushStatus' in $PUSH_RS)"
+        bad "push-bridge: PushStatus has an enabled field (no struct block)"
+        bad "push-bridge: PushStatus has a permission field (no struct block)"
+        bad "push-bridge: PushStatus has NO token field (no struct block)"
+    else
+        if printf '%s\n' "$ps_block" | grep -qF 'enabled'; then
+            ok "push-bridge: PushStatus has an enabled field"
+        else
+            bad "push-bridge: PushStatus has an enabled field"
+        fi
+        if printf '%s\n' "$ps_block" | grep -qF 'permission'; then
+            ok "push-bridge: PushStatus has a permission field"
+        else
+            bad "push-bridge: PushStatus has a permission field"
+        fi
+        if printf '%s\n' "$ps_block" | grep -qF 'token'; then
+            bad "push-bridge: PushStatus has NO token field (the sanitized shape must not carry it)"
+        else
+            ok "push-bridge: PushStatus has NO token field"
+        fi
+    fi
 fi
-# JS gets only enabled/permission through later Rust commands — no
+
+# ── capabilities — six grants, two of them the new push app commands ─────
+
+# loopback.json grants EXACTLY the four barcode grants plus the two new
+# app-command grants (allow-push-status / allow-push-set-enabled — the
+# AppManifest autogenerates those names from the command names).
+for grant in \
+    'barcode-scanner:allow-cancel' \
+    'barcode-scanner:allow-check-permissions' \
+    'barcode-scanner:allow-request-permissions' \
+    'barcode-scanner:allow-scan' \
+    'allow-push-status' \
+    'allow-push-set-enabled'; do
+    grep_ok "capabilities: loopback.json grants $grant" "$grant" "$LOOPBACK"
+done
+# …and nothing else: the standalone string entries are exactly six.
+n=$(grep -cE '^[[:space:]]*"[^"]+",?$' "$LOOPBACK" 2>/dev/null || true)
+if [ "$n" = "6" ]; then
+    ok "capabilities: loopback.json has exactly six grants"
+else
+    bad "capabilities: loopback.json has exactly six grants (found ${n:-0} string entries — expected the four barcode + two push grants)"
+fi
+# JS gets only enabled/permission through the two app commands — no
 # capability may grant the push plugin anything directly.
 if grep -qF 'push:' "$CAPS_DIR"/*.json 2>/dev/null; then
-    bad "capabilities: JS gets no push permission (a 'push:' grant exists in $CAPS_DIR)"
+    bad "capabilities: JS gets no push plugin permission (a 'push:' grant exists in $CAPS_DIR)"
 else
-    ok "capabilities: JS gets no push permission (no 'push:' grant)"
+    ok "capabilities: JS gets no push plugin permission (no 'push:' grant)"
+fi
+
+# ── build.rs + lib.rs — manifest commands + handler wiring ───────────────
+
+# The AppManifest declares exactly the two app commands (the ACL
+# allow-push-*/deny-push-* permissions are autogenerated from them) and
+# no inlined plugin entries — the push plugin registers through lib.rs.
+grep_ok "build.rs: AppManifest present" 'AppManifest' "$MOBILE_BUILD_RS"
+grep_ok "build.rs: manifest command push_status" 'push_status' "$MOBILE_BUILD_RS"
+grep_ok "build.rs: manifest command push_set_enabled" 'push_set_enabled' "$MOBILE_BUILD_RS"
+grep_bad "build.rs: no InlinedPlugin entry" 'InlinedPlugin' "$MOBILE_BUILD_RS"
+
+# lib.rs: mod push + the cfg-gated push::init + a generate_handler list
+# carrying exactly those two commands.
+grep_ok "lib.rs: declares mod push" 'mod push' "$MOBILE_LIB_RS"
+# The Kotlin plugin exists on Android only — the registration must sit
+# under a cfg gate (the gate line is within 5 lines above push::init).
+if grep -B5 -F 'push::init' "$MOBILE_LIB_RS" 2>/dev/null | grep -q 'cfg('; then
+    ok "lib.rs: push::init is cfg-gated"
+else
+    bad "lib.rs: push::init is cfg-gated (no cfg( within 5 lines above the push::init registration in $MOBILE_LIB_RS)"
+fi
+gh_block=$(sed -n '/generate_handler!/,/]/p' "$MOBILE_LIB_RS" 2>/dev/null)
+if [ -z "$gh_block" ]; then
+    bad "lib.rs: generate_handler lists push_status (no generate_handler! in $MOBILE_LIB_RS)"
+    bad "lib.rs: generate_handler lists push_set_enabled (no generate_handler! in $MOBILE_LIB_RS)"
+    bad "lib.rs: generate_handler lists exactly two commands (no generate_handler! in $MOBILE_LIB_RS)"
+else
+    if printf '%s\n' "$gh_block" | grep -qF 'push_status'; then
+        ok "lib.rs: generate_handler lists push_status"
+    else
+        bad "lib.rs: generate_handler lists push_status"
+    fi
+    if printf '%s\n' "$gh_block" | grep -qF 'push_set_enabled'; then
+        ok "lib.rs: generate_handler lists push_set_enabled"
+    else
+        bad "lib.rs: generate_handler lists push_set_enabled"
+    fi
+    # Exactly the two push commands — the command count is additionally
+    # locked by the two-#[tauri::command] check on push.rs above.
+    n=$(printf '%s\n' "$gh_block" | grep -o 'push::' | wc -l | tr -d ' ')
+    if [ "$n" = "2" ]; then
+        ok "lib.rs: generate_handler lists exactly the two push commands"
+    else
+        bad "lib.rs: generate_handler lists exactly the two push commands (found $n 'push::' paths in the generate_handler! block)"
+    fi
 fi
 
 # ── google-services.json — ignored, untracked, never a real credential ───
@@ -427,7 +606,7 @@ grep_ok_live "smoke: asserts the peakbot_push channel in the built APK" \
 
 # ── YAGNI guards (GREEN from day one — a later slice adding one fails) ───
 
-grep_bad "yagni: no APNs in the mobile Kotlin or plugin" 'apns' "$SVC_KT" "$MAIN_KT" "$PUSH_RS"
+grep_bad "yagni: no APNs in the mobile Kotlin or plugin" 'apns' "$SVC_KT" "$MAIN_KT" "$PUSH_KT" "$PUSH_RS"
 grep_bad "yagni: no WebPush in the mobile Rust glue" 'webpush' "$root"/mobile/src-tauri/src/*.rs
 
 # ── verdict ──────────────────────────────────────────────────────────────
