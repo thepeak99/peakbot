@@ -1,5 +1,6 @@
-//! The HTTP boundary: `/login`, `/oidc/callback`, `/token`, `/logout`, `/ws`
-//! (design §5.1). Holds the in-memory `Logins` (OIDC flows + one-time codes).
+//! The HTTP boundary: `/login`, `/oidc/callback`, `/token`, `/logout`,
+//! `/push/token`, `/ws` (design §5.1). Holds the in-memory `Logins` (OIDC
+//! flows + one-time codes).
 //!
 //! Logs carry ids and sizes only: never tokens, codes, states or bodies (§4.9).
 
@@ -8,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{Query, State};
+use axum::extract::{Json, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,7 +20,7 @@ use tokio::sync::watch;
 
 use crate::config::RedirectUri;
 use crate::hub::{Hub, PermitDenied};
-use crate::limits::{CODE_TTL, FLOW_TTL, MAX_LOGINS_IN_FLIGHT, SESSION_TTL};
+use crate::limits::{CODE_TTL, FLOW_TTL, MAX_LOGINS_IN_FLIGHT, MAX_PUSH_TOKEN_LEN, SESSION_TTL};
 use crate::oidc::{self, Oidc};
 use crate::store::{AccountId, Db};
 use crate::{ct_eq, now_secs, random_32};
@@ -132,6 +133,7 @@ pub fn router(state: AppState) -> Router {
         .route("/oidc/callback", get(callback))
         .route("/token", post(token))
         .route("/logout", post(logout))
+        .route("/push/token", post(push_put).delete(push_del))
         .route("/ws", get(ws))
         .with_state(state)
 }
@@ -385,6 +387,95 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     st.hub.close_session(hash, 1008);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct PushTokenReq {
+    token: String,
+}
+
+/// FCM tokens are opaque: any non-blank string without control chars is a
+/// token. The length cap is boundary headroom for future token formats, not
+/// a charset claim.
+fn valid_push_token(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= MAX_PUSH_TOKEN_LEN
+        && !s.chars().any(char::is_control)
+}
+
+/// Bearer auth shared by both push routes: the account-session bearer only
+/// (push never sees a device). Missing, malformed, unknown or expired →
+/// `None`, which both routes answer with 401.
+async fn push_session(st: &AppState, headers: &HeaderMap) -> Option<([u8; 32], AccountId)> {
+    let hash = bearer_hash(headers)?;
+    let acct = st
+        .db
+        .run(move |s| s.session(hash, now_secs()))
+        .await
+        .ok()??;
+    Some((hash, acct))
+}
+
+/// `POST /push/token`: register the caller account's FCM token. Upsert on
+/// `(account_id, token)` — a re-registration refreshes `session_hash`. The
+/// 11th NEW token → 409; an existing token upserts even at the cap.
+async fn push_put(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<PushTokenReq>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Some((hash, acct)) = push_session(&st, &headers).await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(Json(req)) = body else {
+        return text(StatusCode::BAD_REQUEST, "bad push request");
+    };
+    if !valid_push_token(&req.token) {
+        return text(StatusCode::BAD_REQUEST, "bad push request");
+    }
+    match st
+        .db
+        .run(move |s| s.upsert_push_token(acct, &req.token, hash))
+        .await
+    {
+        Ok(Ok(false)) => {
+            tracing::info!(account = acct, "push token registered");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Ok(true)) => (StatusCode::CONFLICT, "too many push tokens").into_response(),
+        _ => {
+            tracing::error!("push: token upsert failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// `DELETE /push/token`: remove the caller account's token row. Absent or
+/// other-account tokens delete as a no-op — the same 204, never an oracle.
+async fn push_del(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<PushTokenReq>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Some((_, acct)) = push_session(&st, &headers).await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(Json(req)) = body else {
+        return text(StatusCode::BAD_REQUEST, "bad push request");
+    };
+    if !valid_push_token(&req.token) {
+        return text(StatusCode::BAD_REQUEST, "bad push request");
+    }
+    if !matches!(
+        st.db
+            .run(move |s| s.delete_push_token(acct, &req.token))
+            .await,
+        Ok(Ok(()))
+    ) {
+        tracing::error!("push: token delete failed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
