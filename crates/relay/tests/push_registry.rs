@@ -7,6 +7,11 @@
 //! not exist yet, so every test here fails on a 404 (route missing) until the
 //! implementation lands.
 //!
+//! Since the push-notify slice, the push routes are gated on a configured
+//! `PushSender`, so every test here spawns via `TestRelay::spawn_with_push()`
+//! (harness-setup adaptation only — the assertions are the #524 contract
+//! unchanged).
+//!
 //! The auth under test is the existing **account bearer session**
 //! (`Authorization: Bearer <token>` resolving a `sessions(token_hash,
 //! account_id, expires_at)` row) — NOT the linked-device Hello auth: the push
@@ -80,7 +85,7 @@ async fn delete_account(t: &mut TestRelay, subject: &str) {
 
 #[tokio::test]
 async fn push_post_without_bearer_401() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let r = t
         .push_post(None, serde_json::json!({ "token": "tok" }))
         .await;
@@ -89,7 +94,7 @@ async fn push_post_without_bearer_401() {
 
 #[tokio::test]
 async fn push_post_malformed_bearer_401() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let r = t
         .push_post(Some("not-a-bearer"), serde_json::json!({ "token": "tok" }))
         .await;
@@ -104,7 +109,7 @@ async fn push_post_malformed_bearer_401() {
 
 #[tokio::test]
 async fn push_delete_without_bearer_401() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let r = t
         .push_delete(None, serde_json::json!({ "token": "tok" }))
         .await;
@@ -113,7 +118,7 @@ async fn push_delete_without_bearer_401() {
 
 #[tokio::test]
 async fn push_post_expired_session_401() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-expired").await;
     // 14 d idle + 1 s ⇒ the sweeper deletes the session row.
     t.sweep_at(now() + peakbot_relay::limits::SESSION_TTL + 1)
@@ -132,7 +137,7 @@ async fn push_post_expired_session_401() {
 
 #[tokio::test]
 async fn push_post_stores_account_token_and_session_hash() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-store").await;
     let r = t
         .push_post(Some(&bearer), serde_json::json!({ "token": "fcm-tok-abc" }))
@@ -152,7 +157,7 @@ async fn push_post_stores_account_token_and_session_hash() {
 async fn push_same_token_from_two_accounts_stays_two_rows() {
     // Account scoping: the PK is (account_id, token) — the same token string
     // under two accounts is two independent rows.
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let a = t.login("push-acct-a").await;
     let b = t.login("push-acct-b").await;
     t.push_post(Some(&a), serde_json::json!({ "token": "shared-tok" }))
@@ -175,7 +180,7 @@ async fn push_same_token_from_two_accounts_stays_two_rows() {
 
 #[tokio::test]
 async fn push_duplicate_post_is_idempotent() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-dup").await;
     let r1 = t
         .push_post(Some(&bearer), serde_json::json!({ "token": "tok-dup" }))
@@ -199,7 +204,7 @@ async fn push_duplicate_post_is_idempotent() {
 
 #[tokio::test]
 async fn push_re_registration_updates_session_hash_without_duplicate() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let s1 = t.login("push-relogin").await;
     let s2 = t.login("push-relogin").await; // a second session of the same account
     t.push_post(Some(&s1), serde_json::json!({ "token": "tok-move" }))
@@ -221,7 +226,7 @@ async fn push_re_registration_updates_session_hash_without_duplicate() {
 
 #[tokio::test]
 async fn push_post_blank_token_400() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-blank").await;
     for bad in ["", " ", "   "] {
         let r = t
@@ -237,7 +242,7 @@ async fn push_post_blank_token_400() {
 
 #[tokio::test]
 async fn push_post_control_char_token_400() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-ctl").await;
     for bad in [
         "tok\nen",
@@ -260,7 +265,7 @@ async fn push_post_control_char_token_400() {
 
 #[tokio::test]
 async fn push_post_token_at_max_length_accepted() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-max").await;
     let tok = "x".repeat(MAX_TOKEN_LEN);
     let r = t
@@ -278,7 +283,7 @@ async fn push_post_token_at_max_length_accepted() {
 
 #[tokio::test]
 async fn push_post_oversized_token_400() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-oversize").await;
     let r = t
         .push_post(
@@ -297,7 +302,7 @@ async fn push_post_oversized_token_400() {
 async fn push_post_unicode_token_accepted() {
     // "Without pretending to know FCM's future token format": any visible
     // string is a valid token, including non-ASCII.
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-unicode").await;
     let tok = "fcm-toké-🔥-日本";
     let r = t
@@ -311,7 +316,7 @@ async fn push_post_unicode_token_accepted() {
 
 #[tokio::test]
 async fn push_post_missing_or_nonstring_token_400() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-fields").await;
     let r = t.push_post(Some(&bearer), serde_json::json!({})).await;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST, "missing token → 400");
@@ -327,7 +332,7 @@ async fn push_post_missing_or_nonstring_token_400() {
 
 #[tokio::test]
 async fn push_post_non_json_body_400() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-body").await;
     // No body at all: the route must say which token, not swallow it.
     let client = reqwest::Client::new();
@@ -352,7 +357,7 @@ async fn push_post_non_json_body_400() {
 
 #[tokio::test]
 async fn push_eleventh_distinct_token_409() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-cap").await;
     for i in 0..MAX_TOKENS_PER_ACCOUNT {
         let r = t
@@ -386,7 +391,7 @@ async fn push_eleventh_distinct_token_409() {
 
 #[tokio::test]
 async fn push_re_register_existing_token_at_cap_204() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-cap-re").await;
     for i in 0..MAX_TOKENS_PER_ACCOUNT {
         t.push_post(
@@ -411,7 +416,7 @@ async fn push_re_register_existing_token_at_cap_204() {
 
 #[tokio::test]
 async fn push_delete_removes_caller_account_row() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-del").await;
     t.push_post(Some(&bearer), serde_json::json!({ "token": "tok-del" }))
         .await;
@@ -425,7 +430,7 @@ async fn push_delete_removes_caller_account_row() {
 
 #[tokio::test]
 async fn push_delete_repeat_204() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-del-repeat").await;
     t.push_post(Some(&bearer), serde_json::json!({ "token": "tok-x" }))
         .await;
@@ -445,7 +450,7 @@ async fn push_delete_repeat_204() {
 
 #[tokio::test]
 async fn push_delete_other_account_token_204_non_probing() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let a = t.login("push-probe-a").await;
     let b = t.login("push-probe-b").await; // a different account
     t.push_post(Some(&a), serde_json::json!({ "token": "tok-a" }))
@@ -471,7 +476,7 @@ async fn push_delete_other_account_token_204_non_probing() {
 
 #[tokio::test]
 async fn push_delete_malformed_body_400() {
-    let t = TestRelay::spawn().await;
+    let t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-del-bad").await;
     // The DELETE half validates like the POST half: it must say which token.
     let r = t.push_delete(Some(&bearer), serde_json::json!({})).await;
@@ -494,7 +499,7 @@ async fn push_delete_malformed_body_400() {
 
 #[tokio::test]
 async fn push_account_deletion_cascades_token_rows() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-cascade").await;
     t.push_post(Some(&bearer), serde_json::json!({ "token": "tok-cascade" }))
         .await;
@@ -514,7 +519,7 @@ async fn push_reset_account_removes_all_its_tokens_only() {
     // sessions but RETAINS the account row, so the FK cascade never fires —
     // the reset itself must delete the tokens, or they stay orphaned and
     // keep pinging a phone the user just reset.
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let x1 = t.login("push-reset-x").await; // account X, session 1
     let x2 = t.login("push-reset-x").await; // account X, session 2
     t.push_post(Some(&x1), serde_json::json!({ "token": "tok-x1" }))
@@ -542,7 +547,7 @@ async fn push_logout_removes_only_that_sessions_tokens() {
     // Logout is this relay's only explicit revocation path (`revoke_session`),
     // so this test covers revocation too: rows tied to the revoked
     // `session_hash` go; every other session's and account's rows stay.
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let a1 = t.login("push-logout").await; // account X, session 1
     let a2 = t.login("push-logout").await; // account X, session 2
     let b1 = t.login("push-other-acct").await; // account Y
@@ -572,7 +577,7 @@ async fn push_logout_removes_only_that_sessions_tokens() {
 
 #[tokio::test]
 async fn push_session_expiry_keeps_tokens() {
-    let mut t = TestRelay::spawn().await;
+    let mut t = TestRelay::spawn_with_push().await.0;
     let bearer = t.login("push-expiry").await;
     t.push_post(Some(&bearer), serde_json::json!({ "token": "tok-keep" }))
         .await;
