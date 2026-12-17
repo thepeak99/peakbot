@@ -57,7 +57,7 @@ pub fn push_op(
     cloud_active: bool,
     enabled: bool,
     permission_granted: bool,
-    token: Option<PushToken>,
+    token: Option<&PushToken>,
 ) -> Option<PushOp> {
     if !cloud_active || token.is_none() {
         return None;

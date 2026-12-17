@@ -2,6 +2,7 @@
 
 import { useState, type ReactNode } from "react";
 import { COPY } from "./copy";
+import { PushToggle } from "./PushToggle";
 import { store } from "./store";
 import { SafeDialog } from "./SafeDialog";
 import { SasWords } from "./SasWords";
@@ -356,6 +357,7 @@ export function CloudPane() {
       {signOut}
       {statusLines(snapshot, visibleError, error_code)}
       {body}
+      <PushToggle />
     </div>
   );
 }

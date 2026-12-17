@@ -53,6 +53,28 @@ root=/w
 [ -d "$root/mobile" ] \
     || { echo "❌ $root/mobile not found — mount the worktree at /w" >&2; exit 1; }
 
+# Decode the Firebase client config (GOOGLE_SERVICES_JSON_B64) into the
+# gradle app dir at mode 600; clean up only a file this function decoded.
+# A manually placed file is kept; missing both fails loudly.
+write_google_services() {
+    gs_target="$root/mobile/src-tauri/gen/android/app/google-services.json"
+    GOOGLE_SERVICES_DECODED=0
+    if [ -f "$secrets_dir/GOOGLE_SERVICES_JSON_B64" ]; then
+        mkdir -p "$(dirname "$gs_target")"
+        if ! base64 -d < "$secrets_dir/GOOGLE_SERVICES_JSON_B64" > "$gs_target"; then
+            rm -f "$gs_target"
+            echo "❌ failed to decode GOOGLE_SERVICES_JSON_B64 into $gs_target" >&2
+            exit 1
+        fi
+        chmod 600 "$gs_target"
+        GOOGLE_SERVICES_DECODED=1
+        trap 'if [ "${GOOGLE_SERVICES_DECODED:-0}" = 1 ]; then rm -f "$gs_target"; fi' EXIT
+    elif [ ! -f "$gs_target" ]; then
+        echo "❌ missing google-services.json: provide GOOGLE_SERVICES_JSON_B64 or place $gs_target manually" >&2
+        exit 1
+    fi
+}
+
 # Version: mobile/src-tauri/tauri.conf.json (the single source of truth;
 # the Makefile's release-bump keeps it in sync with the root Cargo.toml).
 VERSION=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -69,6 +91,7 @@ echo "📱 PeakBot Mobile $VERSION (Android arm64)"
 #      ANDROID_KEYSTORE_PROPERTIES. No secrets ⇒ the debug build
 #      (apk only; aab has no debug fallback).
 secrets_dir=/run/secrets
+write_google_services
 have_secrets=0
 if [ -f "$secrets_dir/ANDROID_KEYSTORE_B64" ] \
     && [ -f "$secrets_dir/ANDROID_KEYSTORE_PASSWORD" ] \
@@ -125,7 +148,7 @@ export CARGO_PROFILE_RELEASE_STRIP=true
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
 
 if [ "$have_secrets" = 1 ]; then
-    trap 'rm -f "$secrets_dir/keystore.jks" "$secrets_dir/keystore.properties"' EXIT
+    trap 'rm -f "$secrets_dir/keystore.jks" "$secrets_dir/keystore.properties"; if [ "${GOOGLE_SERVICES_DECODED:-0}" = 1 ]; then rm -f "$gs_target"; fi' EXIT
     base64 -d < "$secrets_dir/ANDROID_KEYSTORE_B64" > "$secrets_dir/keystore.jks"
     {
         printf 'storePassword=%s\n' "$(cat "$secrets_dir/ANDROID_KEYSTORE_PASSWORD")"

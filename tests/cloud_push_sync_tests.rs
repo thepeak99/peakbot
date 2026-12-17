@@ -109,6 +109,11 @@ async fn boot(relay: Option<&FakeRelay>) -> (LocalCore, SocketAddr) {
          {cloud_block}\
          profiles:\n  dev:\n    agents:\n      main:\n        model: mock\n"
     );
+    // The process-wide roots share one data dir; clear the persisted cloud
+    // store so each boot starts with a fresh identity/session.
+    if let Some(cloud) = paths::app_data_dir().map(|d| d.join("cloud")) {
+        let _ = std::fs::remove_dir_all(cloud);
+    }
     std::fs::write(paths::config_dir().unwrap().join("config.yaml"), yaml).expect("write config");
     let core = LocalCore::boot(TOKEN.to_string()).await.expect("boot");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -345,7 +350,7 @@ async fn push_sync_overlapping_syncs_serialize_and_keep_order() {
 
     // B (toggle off) starts while A still holds the sync: serialized ⇒
     // it waits — it must NOT reach the relay alongside A.
-    let b = {
+    let _b = {
         let core = core.clone();
         tokio::spawn(async move { core.push_sync(Some(&tok_b), false, true).await })
     };
@@ -361,10 +366,10 @@ async fn push_sync_overlapping_syncs_serialize_and_keep_order() {
     // client timeout in the background — the ARRIVAL below is the contract.
     fake.release_push();
     wait_hits(&fake, 2).await;
-    let methods: Vec<&str> = fake
+    let methods: Vec<String> = fake
         .push_requests()
         .iter()
-        .map(|r| r.method.as_str())
+        .map(|r| r.method.clone())
         .collect();
     assert_eq!(
         methods,

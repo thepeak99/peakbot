@@ -24,6 +24,9 @@ pub struct LocalCore {
     /// This core's own Cloud handle (the process-wide one is set once and
     /// would go stale across a restart in the same process).
     cloud: Option<crate::cloud::CloudHandle>,
+    /// Serializes push reconciliation so overlapping triggers never
+    /// interleave HTTP calls (the next trigger waits, then reads live state).
+    push_lock: tokio::sync::Mutex<()>,
 }
 
 impl LocalCore {
@@ -100,6 +103,7 @@ impl LocalCore {
             router: ui.router(),
             reaper: ui.spawn_reaper(),
             cloud,
+            push_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -143,6 +147,45 @@ impl LocalCore {
     pub async fn set_foreground(&self, fg: bool) {
         if let Some(handle) = self.cloud.clone() {
             handle.set_foreground(fg).await;
+        }
+    }
+
+    /// The core's cloud state watch, when Cloud Mode is configured. The
+    /// phone's push lifecycle uses it to reconcile when the link becomes
+    /// Active.
+    pub fn cloud_state(&self) -> Option<tokio::sync::watch::Receiver<crate::cloud::CloudState>> {
+        self.cloud.as_ref().map(|handle| handle.state())
+    }
+
+    /// Reconcile this device's push registration with the relay (Android
+    /// push slice 3). The parsed token is borrowed so one parse serves both
+    /// the `push_op` decision and the wire call; no queue, cache, or pending
+    /// state exists. Not Active or tokenless ⇒ no-op; cloud errors are
+    /// logged (redacted) and swallowed. Overlapping syncs serialize.
+    pub async fn push_sync(
+        &self,
+        token: Option<&crate::cloud::push::PushToken>,
+        enabled: bool,
+        permission_granted: bool,
+    ) {
+        let _guard = self.push_lock.lock().await;
+        let Some(handle) = self.cloud.as_ref() else {
+            return;
+        };
+        let active = handle.state().borrow().kind() == crate::cloud::CloudStateKind::Active;
+        let Some(op) = crate::cloud::push::push_op(active, enabled, permission_granted, token)
+        else {
+            return;
+        };
+        let Some(token) = token else {
+            return;
+        };
+        let result = match op {
+            crate::cloud::push::PushOp::Register => handle.push_register(token).await,
+            crate::cloud::push::PushOp::Unregister => handle.push_unregister(token).await,
+        };
+        if let Err(e) = result {
+            tracing::warn!(?op, error = %e, "push sync failed");
         }
     }
 }

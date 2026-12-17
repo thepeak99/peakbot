@@ -8,6 +8,7 @@
 mod keystore;
 mod local;
 mod nav;
+pub mod push;
 // iOS glue: the edge-swipe back gesture + the data root's backup
 // exclusion. Compiled for the iOS target only.
 #[cfg(target_os = "ios")]
@@ -175,6 +176,7 @@ async fn restart_local(app: &AppHandle) {
             app_index_url()
         }
     };
+    push::push_sync_lifecycle(app);
     if let Err(e) = window.navigate(next) {
         log::warn!("navigate after restart: {e}");
     }
@@ -234,6 +236,7 @@ async fn foreground(app: &AppHandle) {
     if let Some(core) = local.core() {
         core.set_foreground(true).await;
     }
+    push::push_sync_trigger(app);
 }
 
 /// P5 T8: the app went to the background. The core debounces the
@@ -291,6 +294,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(not(target_os = "ios"))]
     let _ = window;
+    push::push_sync_lifecycle(app.handle());
     Ok(())
 }
 
@@ -342,6 +346,8 @@ pub fn run() {
     let builder = builder
         .plugin(tauri_plugin_barcode_scanner::init())
         .plugin(tauri_plugin_deep_link::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(push::init());
     builder
         .setup(move |app| {
             // P5 T8: deep-link cold start — if the app was launched via a
@@ -375,6 +381,10 @@ pub fn run() {
             }
             setup(app)
         })
+        .invoke_handler(tauri::generate_handler![
+            push::push_status,
+            push::push_set_enabled
+        ])
         .build(tauri::generate_context!())
         .expect("error while building PeakBot Mobile")
         .run(|app, event| {

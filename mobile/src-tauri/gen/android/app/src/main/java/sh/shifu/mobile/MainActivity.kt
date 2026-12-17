@@ -1,5 +1,6 @@
 package sh.shifu.mobile
 
+import android.app.NotificationChannel
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -12,9 +13,23 @@ import androidx.core.view.WindowInsetsCompat
 private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 
 class MainActivity : TauriActivity() {
+  private fun createPushChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val channel = NotificationChannel(
+        "peakbot_push",
+        "PeakBot",
+        PUSH_IMPORTANCE_DEFAULT
+      )
+      channel.setSound(null, null)
+      channel.enableVibration(false)
+      pushChannelManager(this).createNotificationChannel(channel)
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    createPushChannel()
 
     // targetSdk 35+ enforces edge-to-edge (no opt-out from 36), and Android
     // WebView reports env(safe-area-inset-*) as 0 — so the SPA's top bar

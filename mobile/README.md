@@ -197,8 +197,7 @@ gitea-runner register --no-interactive \
 
 ## Not supported
 
-Push notifications from the app, running code on the phone, and
-pairing with plain-HTTP servers (HTTPS only).
+Running code on the phone, and pairing with plain-HTTP servers (HTTPS only).
 
 ## Repo layout
 
