@@ -84,6 +84,10 @@ printf '%s\n' "$badging" | grep -qF "uses-permission: name='android.permission.A
     || fail "badging lacks ACCESS_LOCAL_NETWORK"
 ok "badging ACCESS_LOCAL_NETWORK"
 
+printf '%s\n' "$badging" | grep -qF "uses-permission: name='android.permission.POST_NOTIFICATIONS'" \
+    || fail "badging lacks POST_NOTIFICATIONS"
+ok "badging POST_NOTIFICATIONS"
+
 # ── 2. signing: always verify; pin the release cert (REL-1) ─────────────
 certs=$(apksigner verify --print-certs "$apk") || fail "apksigner verify --print-certs"
 ok "apksigner verify"
@@ -129,6 +133,12 @@ allow_backup=$(printf '%s\n' "$manifest" | grep -F 'allowBackup' | sed 's/.*allo
 [ "$allow_backup" = "false" ] \
     || fail "the merged manifest does not have allowBackup=\"false\" (got '${allow_backup:-<none>}')"
 ok 'manifest allowBackup="false"'
+
+printf '%s\n' "$manifest" | grep -qF 'com.google.firebase.messaging.default_notification_channel_id' \
+    || fail "the merged manifest lacks the default notification channel metadata"
+printf '%s\n' "$manifest" | grep -qF 'peakbot_push' \
+    || fail "the merged manifest lacks the peakbot_push notification channel"
+ok "manifest default notification channel peakbot_push"
 
 # ── 5. the NSC resource: system CAs only + 127.0.0.1 cleartext ──────────
 # Release resource shrinking renames the file (debug: res/xml/

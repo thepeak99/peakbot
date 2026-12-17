@@ -33,6 +33,9 @@ jobs:
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
       PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+      # The Firebase client config decoded into google-services.json for the
+      # Android build.
+      GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
       # A Gitea VARIABLE (not a secret): draft (default when unset) | completed.
       PLAY_RELEASE_STATUS: ${{ vars.PLAY_RELEASE_STATUS }}
 

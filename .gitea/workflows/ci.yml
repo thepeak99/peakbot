@@ -91,6 +91,7 @@ jobs:
           set -eu
           cargo clippy --locked --lib --no-default-features -- -D warnings
           cargo test --locked --lib --no-default-features
+          cargo test --locked --no-default-features --test cloud_push_sync_tests
           cargo test --locked --lib --no-default-features local_edition_canary -- --exact | tee /tmp/canary.log
           grep -q 'test result: ok. 1 passed' /tmp/canary.log
 

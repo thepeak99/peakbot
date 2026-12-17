@@ -40,6 +40,7 @@ zeroize = "1"
 rust-embed = { version = "8", features = ["debug-embed"] }
 # generate_context!() requires serde_json to be a direct dependency.
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 
 # QR pairing (CAMERA via the barcode plugin) — mobile targets only.
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]

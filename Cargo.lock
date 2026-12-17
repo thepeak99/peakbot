@@ -5346,6 +5346,7 @@ dependencies = [
  "percent-encoding",
  "rust-embed",
  "security-framework 3.7.0",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",

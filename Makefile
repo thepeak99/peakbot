@@ -188,25 +188,38 @@ mobile-android: mobile-android-image
 	  "$$builder" volume create "$$v" >/dev/null 2>&1 || true; \
 	done; \
 	secrets_mount=""; \
+	have_keystore=0; \
 	if [ -n "$${ANDROID_KEYSTORE_B64:-}" ] && [ -n "$${ANDROID_KEYSTORE_PASSWORD:-}" ] \
 	   && [ -n "$${ANDROID_KEY_ALIAS:-}" ] && [ -n "$${ANDROID_KEY_PASSWORD:-}" ]; then \
+	  have_keystore=1; \
+	fi; \
+	if [ "$(ANDROID_FORMAT)" = "aab" ] && [ "$$have_keystore" = 0 ]; then \
+	  echo "❌ ANDROID_FORMAT=aab requires ANDROID_KEYSTORE_* secrets"; exit 1; \
+	fi; \
+	if [ "$$have_keystore" = 1 ] || [ -n "$${GOOGLE_SERVICES_JSON_B64:-}" ] \
+	   || [ -n "$${PERMA_CRYPTO_TOKEN:-}" ]; then \
 	  secret_dir=$$(mktemp -d "$${TMPDIR:-/tmp}/pbm-android-secrets.XXXXXX"); \
 	  chmod 700 "$$secret_dir"; \
 	  trap 'rm -rf "$$secret_dir"' EXIT; \
-	  { printf '%s' "$$ANDROID_KEYSTORE_B64";        } > "$$secret_dir/ANDROID_KEYSTORE_B64"; \
-	  { printf '%s' "$$ANDROID_KEYSTORE_PASSWORD";   } > "$$secret_dir/ANDROID_KEYSTORE_PASSWORD"; \
-	  { printf '%s' "$$ANDROID_KEY_ALIAS";           } > "$$secret_dir/ANDROID_KEY_ALIAS"; \
-	  { printf '%s' "$$ANDROID_KEY_PASSWORD";        } > "$$secret_dir/ANDROID_KEY_PASSWORD"; \
+	  if [ "$$have_keystore" = 1 ]; then \
+	    { printf '%s' "$$ANDROID_KEYSTORE_B64";        } > "$$secret_dir/ANDROID_KEYSTORE_B64"; \
+	    { printf '%s' "$$ANDROID_KEYSTORE_PASSWORD";   } > "$$secret_dir/ANDROID_KEYSTORE_PASSWORD"; \
+	    { printf '%s' "$$ANDROID_KEY_ALIAS";           } > "$$secret_dir/ANDROID_KEY_ALIAS"; \
+	    { printf '%s' "$$ANDROID_KEY_PASSWORD";        } > "$$secret_dir/ANDROID_KEY_PASSWORD"; \
+	  fi; \
+	  if [ -n "$${GOOGLE_SERVICES_JSON_B64:-}" ]; then \
+	    { printf '%s' "$$GOOGLE_SERVICES_JSON_B64"; } > "$$secret_dir/GOOGLE_SERVICES_JSON_B64"; \
+	  fi; \
 	  if [ -n "$${PERMA_CRYPTO_TOKEN:-}" ]; then \
 	    { printf '%s' "$$PERMA_CRYPTO_TOKEN"; } > "$$secret_dir/PERMA_CRYPTO_TOKEN"; \
 	  fi; \
 	  chmod 600 "$$secret_dir"/*; \
 	  secrets_mount="-v $$secret_dir:/run/secrets:z"; \
-	  echo "🔏 Release signing: /run/secrets tmpfs mount prepared (4 secrets)"; \
+	  echo "🔏 Build secrets: /run/secrets tmpfs mount prepared"; \
+	fi; \
+	if [ "$$have_keystore" = 1 ]; then \
+	  echo "🔏 Release signing enabled"; \
 	else \
-	  if [ "$(ANDROID_FORMAT)" = "aab" ]; then \
-	    echo "❌ ANDROID_FORMAT=aab requires ANDROID_KEYSTORE_* secrets"; exit 1; \
-	  fi; \
 	  echo "ℹ️  no ANDROID_KEYSTORE_* secrets — debug-signed -debug.apk (never released)"; \
 	fi; \
 	"$$builder" run --rm --memory=12g --memory-swap=12g \
