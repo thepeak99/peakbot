@@ -261,6 +261,39 @@ pub async fn logout_post(http: &RelayHttp, token: &SessionToken) -> Result<(), C
     Ok(())
 }
 
+/// `POST|DELETE {origin}/push/token` — register/unregister this device's
+/// push token (Android push slice 2; relay half is PR #524). Bearer = the
+/// stored session token, body = the exact one-key `{"token": …}`. Any 2xx
+/// is success; one arrival, one answer — no retries.
+pub async fn push_request(
+    http: &RelayHttp,
+    method: reqwest::Method,
+    bearer: &SessionToken,
+    token: &super::push::PushToken,
+) -> Result<(), CloudError> {
+    let url = http
+        .origin()
+        .join("push/token")
+        .map_err(|e| CloudError::Io(e.to_string()))?;
+    let client = http.client().await?;
+    let req = client
+        .request(method, url)
+        .header("Authorization", format!("Bearer {}", bearer.as_str()))
+        .json(&serde_json::json!({ "token": token.as_str() }))
+        .send();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), req)
+        .await
+        .map_err(|_| CloudError::Io("relay /push/token timed out".into()))?
+        .map_err(|e| CloudError::Io(describe_error(&e)))?;
+    if !resp.status().is_success() {
+        return Err(CloudError::Io(format!(
+            "relay /push/token answered {}",
+            resp.status()
+        )));
+    }
+    Ok(())
+}
+
 /// Flatten an error and its source chain into one message, so a TLS cause
 /// buried under reqwest's "error sending request" surface still reads as a
 /// certificate/verification failure.
