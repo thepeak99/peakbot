@@ -17,7 +17,8 @@ use url::Url;
 use super::actor;
 use super::config::CloudConfig;
 use super::login;
-use super::relay_http::RelayHttp;
+use super::push::PushToken;
+use super::relay_http::{self, RelayHttp};
 use super::store::{PublicState, Seed, SeedStore, SessionToken};
 use super::stream::CloudStream;
 
@@ -587,6 +588,34 @@ impl CloudHandle {
             .map_err(|_| CloudError::Io("the cloud actor stopped".into()))?;
         rx.await
             .map_err(|_| CloudError::Io("the cloud actor stopped".into()))?
+    }
+
+    /// Register this device's push token: `POST {origin}/push/token`,
+    /// Bearer = the stored session token (Android push slice 2). Active
+    /// only; 5 s budget; no retries.
+    pub async fn push_register(&self, token: &PushToken) -> Result<(), CloudError> {
+        let bearer = self.push_bearer()?;
+        relay_http::push_request(&self.relay, reqwest::Method::POST, &bearer, token).await
+    }
+
+    /// Drop this device's token registration: `DELETE {origin}/push/token`,
+    /// the same wire contract as [`CloudHandle::push_register`].
+    pub async fn push_unregister(&self, token: &PushToken) -> Result<(), CloudError> {
+        let bearer = self.push_bearer()?;
+        relay_http::push_request(&self.relay, reqwest::Method::DELETE, &bearer, token).await
+    }
+
+    /// The Active gate + the stored session token, checked BEFORE any push
+    /// request: a non-Active or tokenless device hits the relay zero times.
+    fn push_bearer(&self) -> Result<SessionToken, CloudError> {
+        let kind = self.state.borrow().kind();
+        if kind != CloudStateKind::Active {
+            return Err(CloudError::NotActive(kind));
+        }
+        self.store
+            .load_token()
+            .map_err(|e| CloudError::Io(e.to_string()))?
+            .ok_or_else(|| CloudError::Io("no stored session token".into()))
     }
 }
 
