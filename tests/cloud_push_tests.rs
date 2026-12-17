@@ -356,7 +356,11 @@ async fn push_op_borrows_one_parsed_token_decision_and_wire() {
     dev.handle.push_unregister(&tok).await.expect("unregister");
 
     let reqs = fake.push_requests();
-    assert_eq!(reqs.len(), 2, "one request per call, both with the same token");
+    assert_eq!(
+        reqs.len(),
+        2,
+        "one request per call, both with the same token"
+    );
     for r in &reqs {
         let body = r.body.as_ref().expect("a JSON body");
         assert_eq!(

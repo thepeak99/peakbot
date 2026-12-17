@@ -75,6 +75,18 @@
 #     synthetic {"project_info":{"project_id":"synthetic-push"}} — never a
 #     real google-services file.
 #
+#   - PASS B locks (RED until the implementation lands): the one
+#     reconciliation seam `LocalCore::push_sync` exists (src/embed.rs) and
+#     the bridge (push.rs) triggers syncs through it; launch/foreground
+#     glue (local.rs or lib.rs) reaches it; a CloudState watcher on the
+#     sync path implements the cloud-becoming-Active trigger; a
+#     Mutex/Semaphore on the sync path serializes overlapping syncs (no
+#     pending queue). Behaviour lives in tests/cloud_push_sync_tests.rs,
+#     mobile/src-tauri/tests/push_status.rs and the vitest push files.
+#   - the secret scan excludes THIS file (its own grep pattern contains
+#     the marker) — every other tracked file under mobile/ + scripts/ is
+#     still scanned.
+#
 # Runs NO docker, NO cargo, NO network, NO gradle: file greps + git index
 # queries + the fixture shell harness above. Requires: sh, git, base64,
 # sed, stat (GNU), standard coreutils.
@@ -491,7 +503,12 @@ if [ -n "$(git ls-files -- mobile scripts .gitea Makefile 2>/dev/null | grep -iE
 else
     ok "secrets: no service-account file tracked under mobile/, scripts/, .gitea/, Makefile"
 fi
-if git grep -lF '"private_key"' -- mobile scripts >/dev/null 2>&1; then
+# The scanner's own pattern contains the marker it scans for — exclude
+# THIS file so the check can actually pass; every other tracked file under
+# mobile/ and scripts/ is still scanned unchanged.
+if git grep -lF '"private_key"' \
+        -- mobile scripts ':(exclude)mobile/tests/android-push-contracts.sh' \
+        >/dev/null 2>&1; then
     bad "secrets: no private_key content in any tracked file under mobile/ or scripts/"
 else
     ok "secrets: no private_key content in any tracked file under mobile/ or scripts/"
@@ -608,6 +625,43 @@ grep_ok_live "smoke: asserts the peakbot_push channel in the built APK" \
 
 grep_bad "yagni: no APNs in the mobile Kotlin or plugin" 'apns' "$SVC_KT" "$MAIN_KT" "$PUSH_KT" "$PUSH_RS"
 grep_bad "yagni: no WebPush in the mobile Rust glue" 'webpush' "$root"/mobile/src-tauri/src/*.rs
+
+# ── PASS B — reconciliation triggers + serialized sync ───────────────────
+# RED until the implementation lands: push.rs, LocalCore::push_sync and the
+# trigger wiring do not exist yet. The behaviour lives in Rust
+# (tests/cloud_push_sync_tests.rs), the mobile DTOs
+# (mobile/src-tauri/tests/push_status.rs) and vitest
+# (web/src/push.test.ts, web/src/cloud/PushToggle.test.tsx); these checks
+# only lock the seam names and that every trigger path reaches them.
+
+grep_ok "core: LocalCore owns the push_sync seam (src/embed.rs)" \
+    'push_sync' "$root/src/embed.rs"
+grep_ok "push.rs: the bridge triggers syncs through LocalCore::push_sync" \
+    'push_sync' "$PUSH_RS"
+# Launch + foreground/resume triggers: the shell lifecycle files own those
+# signals (local.rs = core lifecycle, lib.rs = foreground wiring); at least
+# one of them must reach the sync seam — triggers are never un-wired.
+if grep -qF 'push_sync' \
+        "$root/mobile/src-tauri/src/local.rs" "$root/mobile/src-tauri/src/lib.rs" 2>/dev/null; then
+    ok "triggers: launch/foreground glue reaches push_sync (local.rs or lib.rs)"
+else
+    bad "triggers: launch/foreground glue must reach LocalCore::push_sync (no push_sync in local.rs or lib.rs)"
+fi
+# Cloud-becoming-Active trigger: a file on the sync path watches the state.
+if grep -qF 'CloudState' \
+        "$PUSH_RS" "$root/src/embed.rs" \
+        "$root/mobile/src-tauri/src/local.rs" "$root/mobile/src-tauri/src/lib.rs" 2>/dev/null; then
+    ok "triggers: cloud-becoming-Active watcher references CloudState (sync path)"
+else
+    bad "triggers: the cloud-becoming-Active trigger must watch CloudState on the sync path (push.rs / embed.rs / local.rs / lib.rs)"
+fi
+# Serialized syncs: overlapping triggers serialize on the sync path (a
+# mutex/semaphore), never interleave, never grow a pending queue.
+if grep -qE 'Mutex|Semaphore' "$PUSH_RS" "$root/src/embed.rs" 2>/dev/null; then
+    ok "sync: overlapping syncs serialize (Mutex/Semaphore on the sync path)"
+else
+    bad "sync: overlapping syncs must serialize (no Mutex/Semaphore in push.rs or embed.rs — a pending queue is not the fix)"
+fi
 
 # ── verdict ──────────────────────────────────────────────────────────────
 
