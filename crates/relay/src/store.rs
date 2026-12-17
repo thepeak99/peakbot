@@ -367,6 +367,15 @@ impl Store {
         Ok(())
     }
 
+    /// Current FCM tokens for one account, in registration order.
+    pub fn list_push_tokens(&mut self, acct: AccountId) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT token FROM push_tokens WHERE account_id = ?1 ORDER BY rowid")?;
+        let rows = stmt.query_map([acct], |r| r.get(0))?;
+        rows.collect()
+    }
+
     /// Lazy load + cache of the account's verified chain (design §3.3, §6.2).
     /// `None` = empty account (not cached). A stored chain that fails
     /// `extend` is `Corrupt`: fail closed, no repair (design §6.3).

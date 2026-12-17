@@ -34,6 +34,69 @@ impl std::fmt::Debug for ClientSecret {
     }
 }
 
+/// Service-account credentials for FCM HTTP v1. Required fields are validated
+/// at the config boundary; the private key is parsed only when constructing a
+/// sender and `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FcmCredentials {
+    pub project_id: String,
+    pub client_email: String,
+    pub private_key: String,
+    pub token_uri: String,
+}
+
+impl std::fmt::Debug for FcmCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FcmCredentials")
+            .field("project_id", &self.project_id)
+            .field("client_email", &self.client_email)
+            .field("private_key", &"<redacted>")
+            .field("token_uri", &self.token_uri)
+            .finish()
+    }
+}
+
+impl FcmCredentials {
+    /// Parse the four required service-account fields. Error messages name the
+    /// field or syntax only — never the credential contents.
+    pub fn from_json(text: &str) -> Result<Self, ConfigError> {
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|_| ConfigError::Invalid("fcm credentials: malformed JSON".into()))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| ConfigError::Invalid("fcm credentials: not a JSON object".into()))?;
+        let field = |name: &str| -> Result<String, ConfigError> {
+            let v = obj
+                .get(name)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ConfigError::Invalid(format!("fcm credentials: missing {name}")))?;
+            if v.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "fcm credentials: blank {name}"
+                )));
+            }
+            Ok(v.to_string())
+        };
+        let project_id = field("project_id")?;
+        let client_email = field("client_email")?;
+        let private_key = field("private_key")?;
+        let token_uri = field("token_uri")?;
+        let u = url::Url::parse(&token_uri)
+            .map_err(|_| ConfigError::Invalid("fcm credentials: invalid token_uri".into()))?;
+        if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+            return Err(ConfigError::Invalid(
+                "fcm credentials: invalid token_uri".into(),
+            ));
+        }
+        Ok(Self {
+            project_id,
+            client_email,
+            private_key,
+            token_uri,
+        })
+    }
+}
+
 /// One configured IdP (design §3.1). `name` is only the `/login?issuer=` selector.
 #[derive(Debug, Clone)]
 pub struct Issuer {
@@ -58,6 +121,8 @@ pub struct Config {
     pub app_scheme: Option<String>,
     /// ≥ 1, unique names (design §3.1).
     pub issuers: Vec<Issuer>,
+    /// Optional FCM service account; presence enables the push routes.
+    pub fcm: Option<FcmCredentials>,
 }
 
 /// Wire shape of `relay.yaml`; `deny_unknown_fields` is the load-time gate
@@ -70,6 +135,8 @@ struct RawConfig {
     db: std::path::PathBuf,
     #[serde(default)]
     app_scheme: Option<String>,
+    #[serde(default)]
+    fcm_credentials_file: Option<std::path::PathBuf>,
     issuers: Vec<RawIssuer>,
 }
 
@@ -124,12 +191,20 @@ impl Config {
                 "at least one issuer is required".into(),
             ));
         }
+        let fcm = match &raw.fcm_credentials_file {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+                Some(FcmCredentials::from_json(&text)?)
+            }
+            None => None,
+        };
         Ok(Config {
             bind: raw.bind,
             origin,
             db: raw.db,
             app_scheme,
             issuers,
+            fcm,
         })
     }
 }

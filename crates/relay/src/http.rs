@@ -20,8 +20,12 @@ use tokio::sync::watch;
 
 use crate::config::RedirectUri;
 use crate::hub::{Hub, PermitDenied};
-use crate::limits::{CODE_TTL, FLOW_TTL, MAX_LOGINS_IN_FLIGHT, MAX_PUSH_TOKEN_LEN, SESSION_TTL};
+use crate::limits::{
+    CODE_TTL, FLOW_TTL, MAX_LOGINS_IN_FLIGHT, MAX_PUSH_TOKEN_LEN, PUSH_NOTIFY_PER_MINUTE,
+    SESSION_TTL,
+};
 use crate::oidc::{self, Oidc};
+use crate::push::PushSender;
 use crate::store::{AccountId, Db};
 use crate::{ct_eq, now_secs, random_32};
 
@@ -114,6 +118,34 @@ impl Logins {
     }
 }
 
+/// Per-account fixed 60 s window for accepted notify requests.
+#[derive(Clone, Default)]
+pub struct NotifyWindows(Arc<Mutex<HashMap<AccountId, NotifyWin>>>);
+
+struct NotifyWin {
+    at: tokio::time::Instant,
+    n: usize,
+}
+
+impl NotifyWindows {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn allow(&self, account: AccountId) -> bool {
+        let now = tokio::time::Instant::now();
+        let window = std::time::Duration::from_secs(60);
+        let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        g.retain(|_, w| now.duration_since(w.at) < window);
+        let w = g.entry(account).or_insert(NotifyWin { at: now, n: 0 });
+        if w.n >= PUSH_NOTIFY_PER_MINUTE {
+            return false;
+        }
+        w.n += 1;
+        true
+    }
+}
+
 /// Everything the handlers share.
 #[derive(Clone)]
 pub struct AppState {
@@ -124,18 +156,25 @@ pub struct AppState {
     pub hub: Hub,
     pub logins: Logins,
     pub shutdown: watch::Receiver<bool>,
+    /// Present iff FCM (or a test sender) is configured; gates both push routes.
+    pub push: Option<Arc<dyn PushSender>>,
+    pub notify: NotifyWindows,
 }
 
 /// Build the axum router (design §5.1). All bodies JSON unless stated.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let mut app = Router::new()
         .route("/login", get(login))
         .route("/oidc/callback", get(callback))
         .route("/token", post(token))
         .route("/logout", post(logout))
-        .route("/push/token", post(push_put).delete(push_del))
-        .route("/ws", get(ws))
-        .with_state(state)
+        .route("/ws", get(ws));
+    if state.push.is_some() {
+        app = app
+            .route("/push/token", post(push_put).delete(push_del))
+            .route("/push/notify", post(push_notify));
+    }
+    app.with_state(state)
 }
 
 fn sha256(b: &[u8]) -> [u8; 32] {
@@ -475,6 +514,44 @@ async fn push_del(
     ) {
         tracing::error!("push: token delete failed");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /push/notify`: account bearer auth, empty body only, accepted 204.
+/// Sends happen in detached bounded tasks so the response never waits on
+/// Google; no event log, replay or retry.
+async fn push_notify(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some((_, acct)) = push_session(&st, &headers).await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !body.is_empty() {
+        return text(StatusCode::BAD_REQUEST, "bad push request");
+    }
+    let Some(sender) = st.push.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !st.notify.allow(acct) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let tokens = match st.db.run(move |s| s.list_push_tokens(acct)).await {
+        Ok(Ok(tokens)) => tokens,
+        _ => {
+            tracing::error!("push: token list failed");
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    };
+    for token in tokens {
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            if let Err(e) = sender.send(acct, &token).await {
+                tracing::debug!(account = acct, error = %e, "push send failed");
+            }
+        });
     }
     StatusCode::NO_CONTENT.into_response()
 }

@@ -860,7 +860,7 @@ pub struct PushCall {
 #[derive(Clone)]
 pub struct FakePushSender {
     calls: Arc<Mutex<Vec<PushCall>>>,
-    signal: Arc<Mutex<mpsc::UnboundedReceiver<PushCall>>>,
+    signal: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<PushCall>>>,
     tx: mpsc::UnboundedSender<PushCall>,
     fail: Arc<AtomicBool>,
 }
@@ -870,7 +870,7 @@ impl FakePushSender {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),
-            signal: Arc::new(Mutex::new(rx)),
+            signal: Arc::new(tokio::sync::Mutex::new(rx)),
             tx,
             fail: Arc::new(AtomicBool::new(false)),
         }
@@ -888,7 +888,7 @@ impl FakePushSender {
 
     /// The next observed call; 5 s timeout = failure (harness convention).
     pub async fn next_call(&self) -> PushCall {
-        let mut rx = self.signal.lock().unwrap();
+        let mut rx = self.signal.lock().await;
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("next_call: 5 s timeout — the sender was not called")
@@ -897,7 +897,7 @@ impl FakePushSender {
 
     /// Assert no further call arrives — the no-retry / no-replay pin.
     pub async fn expect_no_more_calls(&self) {
-        let mut rx = self.signal.lock().unwrap();
+        let mut rx = self.signal.lock().await;
         if let Ok(call) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
             panic!("unexpected extra sender call: {call:?}");
         }

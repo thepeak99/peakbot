@@ -21,6 +21,37 @@ use std::path::Path;
 use axum::http::StatusCode;
 use peakbot_relay::config::Config;
 
+/// Hold Tokio's test-clock auto-advance off while a paused-clock test runs.
+/// Paused time otherwise auto-advances to pending runtime timers (the relay
+/// sweeper, HTTP client pool idle timeouts) during real I/O waits, making the
+/// virtual clock non-deterministic; explicit `tokio::time::advance` still works.
+struct InhibitAutoAdvance {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl InhibitAutoAdvance {
+    async fn new() -> Self {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let _ = ready_tx.send(());
+            let _ = stop_rx.recv();
+        });
+        let _ = ready_rx.await;
+        Self {
+            stop: Some(stop_tx),
+        }
+    }
+}
+
+impl Drop for InhibitAutoAdvance {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 // ------------------------------------------------------------------- config gate
 
 /// Write a minimal valid relay.yaml (+ its issuer secret file) with `extra`
@@ -374,6 +405,7 @@ async fn push_notify_rate_limited_21st_429() {
     let (t, _sender) = TestRelay::spawn_with_push().await;
     let a = t.login("n-rate-a").await; // real time (R7)…
     let b = t.login("n-rate-b").await;
+    let _clock = InhibitAutoAdvance::new().await;
     tokio::time::pause(); // …then the deterministic clock (ws_auth pattern).
     let limit = 20usize;
     for i in 0..limit {
@@ -409,6 +441,7 @@ async fn push_notify_rate_limit_is_per_account_not_per_session() {
     let (t, _sender) = TestRelay::spawn_with_push().await;
     let a1 = t.login("n-shared").await;
     let a2 = t.login("n-shared").await; // a second session of the SAME account
+    let _clock = InhibitAutoAdvance::new().await;
     tokio::time::pause();
     let limit = 20usize;
     for _ in 0..limit {
@@ -427,6 +460,7 @@ async fn push_notify_rate_limit_is_per_account_not_per_session() {
 async fn push_notify_rejected_requests_do_not_consume_quota() {
     let (t, _sender) = TestRelay::spawn_with_push().await;
     let a = t.login("n-quota").await;
+    let _clock = InhibitAutoAdvance::new().await;
     tokio::time::pause();
     // A 400 (bad body) and a 401 (no bearer) are not accepted requests:
     // the full quota survives them.

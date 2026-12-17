@@ -101,9 +101,9 @@ struct FakeGoogle {
     url: String,
     inner: Arc<GoogleInner>,
     oauth_tx: mpsc::UnboundedSender<OAuthCall>,
-    oauth_rx: Arc<Mutex<mpsc::UnboundedReceiver<OAuthCall>>>,
+    oauth_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<OAuthCall>>>,
     fcm_tx: mpsc::UnboundedSender<FcmCall>,
-    fcm_rx: Arc<Mutex<mpsc::UnboundedReceiver<FcmCall>>>,
+    fcm_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<FcmCall>>>,
 }
 
 impl FakeGoogle {
@@ -121,14 +121,14 @@ impl FakeGoogle {
                 fcm_replies: Mutex::new(VecDeque::new()),
             }),
             oauth_tx,
-            oauth_rx: Arc::new(Mutex::new(oauth_rx)),
+            oauth_rx: Arc::new(tokio::sync::Mutex::new(oauth_rx)),
             fcm_tx,
-            fcm_rx: Arc::new(Mutex::new(fcm_rx)),
+            fcm_rx: Arc::new(tokio::sync::Mutex::new(fcm_rx)),
         };
         let app = axum::Router::new()
             .route("/token", post(oauth_token))
             // Wildcard: the `messages:send` colon must not meet matchit.
-            .route("/v1/*rest", post(fcm_send))
+            .route("/v1/{*rest}", post(fcm_send))
             .with_state(me.clone());
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -148,7 +148,7 @@ impl FakeGoogle {
 
     /// The next recorded OAuth request; 5 s timeout = failure (harness convention).
     async fn next_oauth_call(&self) -> OAuthCall {
-        let mut rx = self.oauth_rx.lock().unwrap();
+        let mut rx = self.oauth_rx.lock().await;
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("next_oauth_call: 5 s timeout — the OAuth endpoint was not called")
@@ -157,7 +157,7 @@ impl FakeGoogle {
 
     /// Assert no further OAuth call arrives — the cache / no-extra-auth pin.
     async fn expect_no_more_oauth_calls(&self) {
-        let mut rx = self.oauth_rx.lock().unwrap();
+        let mut rx = self.oauth_rx.lock().await;
         if let Ok(call) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
             panic!("unexpected extra OAuth call: {call:?}");
         }
@@ -165,7 +165,7 @@ impl FakeGoogle {
 
     /// The next recorded FCM request; 5 s timeout = failure.
     async fn next_fcm_call(&self) -> FcmCall {
-        let mut rx = self.fcm_rx.lock().unwrap();
+        let mut rx = self.fcm_rx.lock().await;
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("next_fcm_call: 5 s timeout — the FCM endpoint was not called")
@@ -174,7 +174,7 @@ impl FakeGoogle {
 
     /// Assert no further FCM request arrives — the one-request-per-send pin.
     async fn expect_no_more_fcm_calls(&self) {
-        let mut rx = self.fcm_rx.lock().unwrap();
+        let mut rx = self.fcm_rx.lock().await;
         if let Ok(call) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
             panic!("unexpected extra FCM call: {call:?}");
         }
@@ -581,6 +581,11 @@ async fn oauth_access_token_refreshed_when_near_expiry() {
         c2.authorization, "Bearer at-near-2",
         "the near-expiry token is refreshed on the next send"
     );
+    // Both sends had to authenticate; drain the two expected grants before
+    // asserting there are no further calls.
+    let o1 = fake.next_oauth_call().await;
+    let o2 = fake.next_oauth_call().await;
+    assert!(!o1.assertion.is_empty() && !o2.assertion.is_empty());
     fake.expect_no_more_oauth_calls().await;
 }
 
@@ -654,6 +659,10 @@ async fn fcm_post_targets_projects_path_with_bearer_and_exact_message_shape() {
         })
     );
     fake.expect_no_more_fcm_calls().await; // exactly one request per send
+    // The single send authenticated once; drain that expected grant before
+    // asserting there are no further OAuth calls.
+    let o = fake.next_oauth_call().await;
+    assert!(!o.assertion.is_empty());
     fake.expect_no_more_oauth_calls().await;
 }
 
