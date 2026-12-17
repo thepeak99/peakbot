@@ -1,0 +1,441 @@
+#!/bin/sh
+#
+# android-push-contracts.sh — static + fixture contract tests for the
+# production Android native FCM bridge (Android push slice 3).
+#
+# Written BEFORE the implementation: expect RED until the developer lands
+#   - AndroidManifest.xml: POST_NOTIFICATIONS, the non-exported
+#     PeakBotMessagingService with com.google.firebase.MESSAGING_EVENT,
+#     the default-channel metadata (peakbot_push) + default notification
+#     icon, a monochrome notification drawable, allowBackup="false", no
+#     foregroundServiceType, no click_action route (tap = default launcher)
+#   - gradle: the com.google.gms.google-services plugin on :app (version
+#     declared in the root buildscript or settings), Firebase BoM 35.3.0 +
+#     firebase-messaging 26.0.3 pinned, AGP still 9.3.1, no flavors, no
+#     applicationIdSuffix, package sh.shifu.mobile unchanged
+#   - PeakBotMessagingService.kt: extends FirebaseMessagingService,
+#     onNewToken persists the token to the app-private SharedPreferences
+#     `peakbot_push` (key `fcm_token`) even if the process is killed,
+#     onMessageReceived deliberately posts NO tray notification (no
+#     NotificationManager/notify anywhere in the file), no exact-convo
+#     extras routing
+#   - the peakbot_push channel (IMPORTANCE_DEFAULT, sound null, vibration
+#     off) created in BOTH MainActivity and the service
+#   - the narrow Tauri plugin mobile/src-tauri/src/push_plugin.rs exposing
+#     EXACTLY three commands (getStatus / requestPermission / setEnabled —
+#     either camelCase or snake_case spellings), no token/notification API,
+#     and no `push:` grant in any capability (JS gets nothing direct)
+#   - gen/android/.gitignore: app/google-services.json ignored + untracked;
+#     no service-account JSON or private_key content tracked anywhere under
+#     mobile/, scripts/, .gitea/
+#   - build-android.sh: write_google_services() (locked name, see below)
+#   - Makefile mobile-android + .gitea/workflows/mobile.yml + release.yml
+#     pass GOOGLE_SERVICES_JSON_B64; ci.yml and ios.yml must NOT (the
+#     secret is scoped to the Android mobile jobs only)
+#   - smoke-android.sh: live POST_NOTIFICATIONS + peakbot_push channel
+#     assertions on the built APK
+#
+# BEHAVIOURAL FAKES (the GOOGLE_SERVICES_JSON_B64 decode/cleanup/missing
+# tests — synthetic fixtures only, no Android build, no real credentials):
+#   write_google_services() — LOCKED INTERFACE: build-android.sh must
+#     define a shell function of exactly that name which
+#       * reads  $secrets_dir/GOOGLE_SERVICES_JSON_B64,
+#       * writes $root/mobile/src-tauri/gen/android/app/google-services.json
+#         with mode 600,
+#       * removes that file it decoded on EXIT — including a failing exit
+#         (the function owns the EXIT trap, so the extracted body is
+#         self-contained),
+#       * a manually placed file (no secret, target already present) is
+#         kept, not removed,
+#       * no secret AND no manual file ⇒ non-zero exit with the expected
+#         target path in the output ("fails loudly").
+#     The suite extracts the function body by name (sed range to the first
+#     `^}`), evals it in a fresh `sh` with $secrets_dir/$root pointed at a
+#     mktemp fixture tree, then evaluates the test body in the SAME shell
+#     so the EXIT trap fires on the way out. A missing function fails every
+#     behavioural check by name.
+#   Fixtures: $D/secrets/GOOGLE_SERVICES_JSON_B64 holds base64 of a
+#     synthetic {"project_info":{"project_id":"synthetic-push"}} — never a
+#     real google-services file.
+#
+# Runs NO docker, NO cargo, NO network, NO gradle: file greps + git index
+# queries + the fixture shell harness above. Requires: sh, git, base64,
+# sed, stat (GNU), standard coreutils.
+#
+# Run:  sh mobile/tests/android-push-contracts.sh   (from the repo root,
+#       or anywhere — invoked from mobile/tests/contracts.sh, the single
+#       CI entry point)
+# Exit: 0 when every check passes (GREEN); 1 with a failing-check list
+#       otherwise (RED — each failure names the missing implementation piece).
+
+set -u
+
+script_dir=$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)
+root=$(cd "$script_dir/../.." >/dev/null 2>&1 && pwd)
+
+GEN="$root/mobile/src-tauri/gen/android"
+MANIFEST="$GEN/app/src/main/AndroidManifest.xml"
+APP_GRADLE="$GEN/app/build.gradle.kts"
+ROOT_GRADLE="$GEN/build.gradle.kts"
+SETTINGS_GRADLE="$GEN/settings.gradle"
+JAVA_DIR="$GEN/app/src/main/java/sh/shifu/mobile"
+SVC_KT="$JAVA_DIR/PeakBotMessagingService.kt"
+MAIN_KT="$JAVA_DIR/MainActivity.kt"
+RES_DIR="$GEN/app/src/main/res"
+PUSH_RS="$root/mobile/src-tauri/src/push_plugin.rs"
+CAPS_DIR="$root/mobile/src-tauri/capabilities"
+GS_REL="mobile/src-tauri/gen/android/app/google-services.json"
+BA="$root/mobile/scripts/build-android.sh"
+SA="$root/mobile/scripts/smoke-android.sh"
+MK="$root/Makefile"
+CI="$root/.gitea/workflows/ci.yml"
+IOSWF="$root/.gitea/workflows/ios.yml"
+MOBILEWF="$root/.gitea/workflows/mobile.yml"
+RELEASEWF="$root/.gitea/workflows/release.yml"
+
+PASS=0
+FAIL=0
+FAILED=""
+
+ok()  { PASS=$((PASS+1)); echo "✅ $1"; }
+bad() { FAIL=$((FAIL+1)); FAILED="${FAILED}  - $1\n"; echo "❌ $1"; }
+
+# grep_ok <name> <fixed-string> <file>
+grep_ok() {
+    if grep -qF -- "$2" "$3" 2>/dev/null; then ok "$1"; else bad "$1 (missing: $2 in $3)"; fi
+}
+
+# grep_bad <name> <fixed-string> <file...> — passes when the string is
+# ABSENT from every file.
+grep_bad() {
+    name=$1; str=$2; shift 2
+    if grep -qF -- "$str" "$@" 2>/dev/null; then bad "$name (forbidden: $str in $*)"; else ok "$name"; fi
+}
+
+# grep_ok_live <name> <fixed-string> <file> — passes only when the string
+# occurs on a NON-COMMENT line (a header comment must not satisfy the lock).
+grep_ok_live() {
+    if grep -v '^[[:space:]]*#' "$3" 2>/dev/null | grep -qF -- "$2"; then ok "$1"; else bad "$1 (missing live: $2 in $3)"; fi
+}
+
+# grep_ok_any <name> <file> <string> [string...] — passes when ANY string
+# occurs in <file> (spelling-tolerant locks: the file must be the 2nd arg).
+grep_ok_any() {
+    name=$1; file=$2; shift 2
+    for s in "$@"; do
+        if grep -qF -- "$s" "$file" 2>/dev/null; then ok "$name"; return; fi
+    done
+    bad "$name (missing any of: $* in $file)"
+}
+
+# ── AndroidManifest.xml — push surface ───────────────────────────────────
+
+grep_ok "manifest: declares POST_NOTIFICATIONS" \
+    'android.permission.POST_NOTIFICATIONS' "$MANIFEST"
+grep_ok "manifest: declares PeakBotMessagingService" \
+    'PeakBotMessagingService' "$MANIFEST"
+
+# The service block: non-exported + MESSAGING_EVENT intent filter.
+svc_block=$(sed -n '/<service/,/<\/service>/p' "$MANIFEST" 2>/dev/null)
+if [ -n "$svc_block" ]; then
+    if printf '%s\n' "$svc_block" | grep -qF 'android:exported="false"'; then
+        ok "manifest: service is non-exported"
+    else
+        bad 'manifest: service is non-exported (no android:exported="false" in the <service> block)'
+    fi
+    if printf '%s\n' "$svc_block" | grep -qF 'com.google.firebase.MESSAGING_EVENT'; then
+        ok "manifest: service binds com.google.firebase.MESSAGING_EVENT"
+    else
+        bad "manifest: service binds com.google.firebase.MESSAGING_EVENT (absent from the <service> block)"
+    fi
+else
+    bad "manifest: service is non-exported (no <service> block in $MANIFEST)"
+    bad "manifest: service binds com.google.firebase.MESSAGING_EVENT (no <service> block in $MANIFEST)"
+fi
+
+# Default notification channel metadata + icon; the tap goes to the default
+# launcher — no click_action / exact-convo route anywhere.
+grep_ok "manifest: default_notification_channel_id metadata" \
+    'com.google.firebase.messaging.default_notification_channel_id' "$MANIFEST"
+grep_ok "manifest: default channel id is peakbot_push" 'peakbot_push' "$MANIFEST"
+grep_ok "manifest: default_notification_icon metadata" \
+    'com.google.firebase.messaging.default_notification_icon' "$MANIFEST"
+grep_bad "manifest: no click_action route (tap = default launcher)" \
+    'click_action' "$MANIFEST"
+# No foreground service: FCM delivery is a plain (non-exported) service.
+grep_bad "manifest: no foregroundServiceType" 'foregroundServiceType' "$MANIFEST"
+# The token/config must not ride along in a cloud backup.
+grep_ok 'manifest: allowBackup="false"' 'android:allowBackup="false"' "$MANIFEST"
+# The default notification icon is monochrome (themed by the system).
+if grep -rl '<monochrome' "$RES_DIR" >/dev/null 2>&1; then
+    ok "manifest: a monochrome notification drawable exists under res/"
+else
+    bad "manifest: a monochrome notification drawable exists under res/ (no <monochrome> layer found)"
+fi
+
+# ── gradle — google-services plugin, pins, no flavors ────────────────────
+
+grep_ok "gradle: :app applies the google-services plugin" \
+    'id("com.google.gms.google-services")' "$APP_GRADLE"
+# The plugin version is declared once (root buildscript classpath or a
+# settings pluginManagement entry) — never per-module without a version.
+if grep -qF 'com.google.gms:google-services' "$ROOT_GRADLE" "$SETTINGS_GRADLE" 2>/dev/null; then
+    ok "gradle: google-services plugin version declared (root buildscript or settings)"
+else
+    bad "gradle: google-services plugin version declared (no com.google.gms:google-services classpath in $ROOT_GRADLE / $SETTINGS_GRADLE)"
+fi
+# Compatibility guard: the repo's actual AGP (verified in source) stays.
+grep_ok "gradle: AGP stays com.android.tools.build:gradle:9.3.1" \
+    'com.android.tools.build:gradle:9.3.1' "$ROOT_GRADLE"
+# Locked pins.
+grep_ok "gradle: Firebase BoM pinned 35.3.0" \
+    'platform("com.google.firebase:firebase-bom:35.3.0")' "$APP_GRADLE"
+grep_ok "gradle: firebase-messaging pinned 26.0.3" \
+    'com.google.firebase:firebase-messaging:26.0.3' "$APP_GRADLE"
+# No flavors / debug suffix / FGS build type: the locked design has none.
+grep_bad "gradle: no productFlavors" 'productFlavors' "$APP_GRADLE"
+grep_bad "gradle: no flavorDimensions" 'flavorDimensions' "$APP_GRADLE"
+grep_bad "gradle: no applicationIdSuffix (package stays sh.shifu.mobile)" \
+    'applicationIdSuffix' "$APP_GRADLE"
+grep_ok "gradle: applicationId stays sh.shifu.mobile" \
+    'applicationId = "sh.shifu.mobile"' "$APP_GRADLE"
+
+# ── Kotlin — FCM token + enabled preference ownership ────────────────────
+
+if [ -f "$SVC_KT" ]; then
+    ok "service: PeakBotMessagingService.kt exists"
+else
+    bad "service: PeakBotMessagingService.kt exists ($SVC_KT missing)"
+fi
+if [ -f "$SVC_KT" ]; then
+    grep_ok "service: extends FirebaseMessagingService" \
+        'FirebaseMessagingService' "$SVC_KT"
+    # onNewToken persists to the app-private SharedPreferences `peakbot_push`
+    # (key `fcm_token`) — putString + an apply()/commit() flush, so the token
+    # survives even if the process is killed.
+    grep_ok "service: defines onNewToken" 'onNewToken' "$SVC_KT"
+    grep_ok "service: persists under the fcm_token key" 'fcm_token' "$SVC_KT"
+    grep_ok "service: writes the token with putString" 'putString' "$SVC_KT"
+    grep_ok_any "service: flushes the preference (apply or commit)" \
+        "$SVC_KT" 'apply()' 'commit()'
+    grep_ok "service: uses the peakbot_push preferences file" \
+        'peakbot_push' "$SVC_KT"
+    # onMessageReceived deliberately posts NO tray notification
+    # (foreground suppression): no NotificationManager, no notify(), and no
+    # exact-convo extras routing in the whole file.
+    grep_ok "service: defines onMessageReceived (deliberate no-op)" \
+        'onMessageReceived' "$SVC_KT"
+    grep_bad "service: no tray notification (no NotificationManager)" \
+        'NotificationManager' "$SVC_KT"
+    grep_bad "service: no notify() call" 'notify(' "$SVC_KT"
+    grep_bad "service: no exact-convo extras route" 'convo' "$SVC_KT"
+fi
+
+# The `enabled` preference is device-local state owned by native Kotlin —
+# the key must exist somewhere under gen/android (the plugin's Android side
+# writes it; the service/plugin reads it).
+if find "$GEN" -name '*.kt' -exec grep -l '"enabled"' {} + 2>/dev/null | grep -q .; then
+    ok "kotlin: the \"enabled\" preference key is owned natively (a .kt under gen/android)"
+else
+    bad 'kotlin: the "enabled" preference key is owned natively (no .kt under gen/android contains "enabled")'
+fi
+
+# The peakbot_push channel: IMPORTANCE_DEFAULT, sound null, vibration off —
+# created in BOTH MainActivity and the service.
+check_channel() {
+    label=$1; f=$2
+    if [ ! -f "$f" ]; then
+        bad "channel: $label creates the peakbot_push channel ($f missing)"
+        bad "channel: $label uses IMPORTANCE_DEFAULT ($f missing)"
+        bad "channel: $label calls createNotificationChannel ($f missing)"
+        bad "channel: $label sets sound null ($f missing)"
+        bad "channel: $label turns vibration off ($f missing)"
+        return
+    fi
+    grep_ok "channel: $label creates the peakbot_push channel" 'peakbot_push' "$f"
+    grep_ok "channel: $label uses IMPORTANCE_DEFAULT" 'IMPORTANCE_DEFAULT' "$f"
+    grep_ok "channel: $label calls createNotificationChannel" 'createNotificationChannel' "$f"
+    grep_ok "channel: $label sets sound null" 'setSound(null' "$f"
+    grep_ok_any "channel: $label turns vibration off" \
+        "$f" 'enableVibration(false)' 'setVibrationEnabled(false)'
+}
+check_channel "the service" "$SVC_KT"
+check_channel "MainActivity" "$MAIN_KT"
+
+# ── PushPlugin — narrow Tauri surface, nothing for JS ────────────────────
+
+if [ -f "$PUSH_RS" ]; then
+    ok "push-plugin: push_plugin.rs exists"
+else
+    bad "push-plugin: push_plugin.rs exists ($PUSH_RS missing)"
+fi
+if [ -f "$PUSH_RS" ]; then
+    # EXACTLY three commands — no general-purpose notification API, no
+    # token getter. A fourth command (e.g. a token/notification one) fails.
+    cmds=$(grep -c '#\[tauri::command\]' "$PUSH_RS" 2>/dev/null || true)
+    if [ "$cmds" = "3" ]; then
+        ok "push-plugin: exactly three tauri commands"
+    else
+        bad "push-plugin: exactly three tauri commands (found ${cmds:-0} #[tauri::command] in $PUSH_RS)"
+    fi
+    # Both spellings accepted (camelCase per the design, snake_case per the
+    # repo's Rust convention) — the contract is the three operations.
+    grep_ok_any "push-plugin: getStatus command" "$PUSH_RS" 'getStatus' 'get_status'
+    grep_ok_any "push-plugin: requestPermission command" "$PUSH_RS" 'requestPermission' 'request_permission'
+    grep_ok_any "push-plugin: setEnabled command" "$PUSH_RS" 'setEnabled' 'set_enabled'
+fi
+# JS gets only enabled/permission through later Rust commands — no
+# capability may grant the push plugin anything directly.
+if grep -qF 'push:' "$CAPS_DIR"/*.json 2>/dev/null; then
+    bad "capabilities: JS gets no push permission (a 'push:' grant exists in $CAPS_DIR)"
+else
+    ok "capabilities: JS gets no push permission (no 'push:' grant)"
+fi
+
+# ── google-services.json — ignored, untracked, never a real credential ───
+
+cd "$root"
+if git check-ignore -q "$GS_REL" 2>/dev/null; then
+    ok "gs: $GS_REL is gitignored"
+else
+    bad "gs: $GS_REL is gitignored (git check-ignore says NOT ignored — add it to gen/android/.gitignore)"
+fi
+if [ -z "$(git ls-files -- "$GS_REL" 2>/dev/null)" ]; then
+    ok "gs: $GS_REL is untracked"
+else
+    bad "gs: $GS_REL is untracked (it is TRACKED — never commit a google-services file)"
+fi
+# Accidental service-account / private-key files: scan only the relevant
+# paths, by name and by content marker — never reading real credentials.
+if [ -n "$(git ls-files -- mobile scripts .gitea Makefile 2>/dev/null | grep -iE 'service[-_]account')" ]; then
+    bad "secrets: no service-account file tracked under mobile/, scripts/, .gitea/, Makefile"
+else
+    ok "secrets: no service-account file tracked under mobile/, scripts/, .gitea/, Makefile"
+fi
+if git grep -lF '"private_key"' -- mobile scripts >/dev/null 2>&1; then
+    bad "secrets: no private_key content in any tracked file under mobile/ or scripts/"
+else
+    ok "secrets: no private_key content in any tracked file under mobile/ or scripts/"
+fi
+cd - >/dev/null 2>&1
+
+# ── build-android.sh — GOOGLE_SERVICES_JSON_B64 decode/cleanup behaviour ─
+
+D=$(mktemp -d)
+trap 'rm -rf "$D"' EXIT
+mkdir -p "$D/secrets" "$D/w/mobile/src-tauri/gen/android/app"
+
+# gs_sub <body> — defines write_google_services (extracted BY NAME from
+# build-android.sh), calls it with the fixture $secrets_dir/$root, then
+# evaluates <body> in the SAME shell so an EXIT trap fires on the way out.
+gs_sub() {
+    sh -c '
+        set -u
+        secrets_dir=$1
+        root=$2
+        ba=$3
+        body_script=$4
+        body=$(sed -n "/^write_google_services()/,/^}/p" "$ba")
+        [ -n "$body" ] || { echo "write_google_services() not found in $ba" >&2; exit 1; }
+        eval "$body"
+        write_google_services
+        eval "$body_script"
+    ' sh "$D/secrets" "$D/w" "$BA" "$1"
+}
+
+GS_TARGET="$D/w/mobile/src-tauri/gen/android/app/google-services.json"
+GS_FIXTURE_B64=$(printf '%s' '{"project_info":{"project_id":"synthetic-push"}}' | base64 | tr -d '\n')
+
+# 1. Decode: the synthetic secret becomes the target file, mode 600.
+printf '%s\n' "$GS_FIXTURE_B64" > "$D/secrets/GOOGLE_SERVICES_JSON_B64"
+rm -f "$GS_TARGET"
+if gs_sub '
+    [ -f "$root/mobile/src-tauri/gen/android/app/google-services.json" ] || exit 1
+    grep -qF "synthetic-push" "$root/mobile/src-tauri/gen/android/app/google-services.json" || exit 1
+    [ "$(stat -c "%a" "$root/mobile/src-tauri/gen/android/app/google-services.json")" = "600" ] || exit 1
+'; then
+    ok "gs: decode writes the synthetic google-services.json with mode 600"
+else
+    bad "gs: decode writes the synthetic google-services.json with mode 600 (write_google_services did not produce the file, its content, or mode 600)"
+fi
+
+# 2. Cleanup: the decoded file is removed on exit — including a failure.
+#    Each body proves the decode ran INSIDE the subshell (file present /
+#    controlled exit code), so a missing write_google_services cannot pass
+#    these checks vacuously.
+printf '%s\n' "$GS_FIXTURE_B64" > "$D/secrets/GOOGLE_SERVICES_JSON_B64"
+rm -f "$GS_TARGET"
+if gs_sub '[ -f "$root/mobile/src-tauri/gen/android/app/google-services.json" ] || exit 5' \
+        >/dev/null 2>&1 \
+   && [ ! -f "$GS_TARGET" ]; then
+    ok "gs: decoded file removed on exit"
+else
+    bad "gs: decoded file removed on exit ($GS_TARGET survived the subshell's exit, or the decode never ran)"
+fi
+printf '%s\n' "$GS_FIXTURE_B64" > "$D/secrets/GOOGLE_SERVICES_JSON_B64"
+rm -f "$GS_TARGET"
+out=$(gs_sub 'exit 7' 2>&1) && rc=0 || rc=$?
+if [ "$rc" = 7 ] && [ ! -f "$GS_TARGET" ]; then
+    ok "gs: decoded file removed on a failing exit too"
+else
+    bad "gs: decoded file removed on a failing exit too (rc=$rc — expected the controlled-failure exit 7 with the decode removed on the way out; output: $out)"
+fi
+
+# 3. Missing config: no secret AND no manual file ⇒ fail loudly naming the
+#    expected target path.
+rm -f "$D/secrets/GOOGLE_SERVICES_JSON_B64" "$GS_TARGET"
+out=$(gs_sub 'true' 2>&1) && rc=0 || rc=$?
+if [ "$rc" != 0 ] && printf '%s' "$out" | grep -qF "google-services.json"; then
+    ok "gs: missing config fails loudly naming the expected path"
+else
+    bad "gs: missing config fails loudly naming the expected path (rc=$rc, output: $out)"
+fi
+
+# 4. Manual placement: no secret but the file is already at the app path
+#    (allowed by design for local builds) ⇒ the build proceeds and the
+#    manual file is KEPT (the cleanup only removes what it decoded).
+printf '%s' '{"project_info":{"project_id":"manual-placement"}}' > "$GS_TARGET"
+out=$(gs_sub 'true' 2>&1) && rc=0 || rc=$?
+if [ "$rc" = 0 ] && [ -f "$GS_TARGET" ] \
+   && grep -qF 'manual-placement' "$GS_TARGET"; then
+    ok "gs: manual placement is kept (no secret, file present ⇒ success, file survives)"
+else
+    bad "gs: manual placement is kept (rc=$rc, output: $out)"
+fi
+
+# ── Make + workflow secret wiring (Android mobile jobs only) ─────────────
+
+grep_ok_live "make: mobile-android passes GOOGLE_SERVICES_JSON_B64 into /run/secrets" \
+    'GOOGLE_SERVICES_JSON_B64' "$MK"
+grep_ok "workflow: mobile.yml passes GOOGLE_SERVICES_JSON_B64" \
+    'secrets.GOOGLE_SERVICES_JSON_B64' "$MOBILEWF"
+grep_ok "workflow: release.yml passes GOOGLE_SERVICES_JSON_B64" \
+    'secrets.GOOGLE_SERVICES_JSON_B64' "$RELEASEWF"
+# Scoped to the Android mobile jobs — unrelated desktop/server/ios builds
+# must not receive the secret.
+grep_bad "workflow: ci.yml does NOT pass GOOGLE_SERVICES_JSON_B64" \
+    'GOOGLE_SERVICES_JSON_B64' "$CI"
+grep_bad "workflow: ios.yml does NOT pass GOOGLE_SERVICES_JSON_B64" \
+    'GOOGLE_SERVICES_JSON_B64' "$IOSWF"
+
+# ── smoke-android.sh — the built APK carries the push surface ────────────
+
+grep_ok_live "smoke: asserts POST_NOTIFICATIONS in the built APK" \
+    'POST_NOTIFICATIONS' "$SA"
+grep_ok_live "smoke: asserts the peakbot_push channel in the built APK" \
+    'peakbot_push' "$SA"
+
+# ── YAGNI guards (GREEN from day one — a later slice adding one fails) ───
+
+grep_bad "yagni: no APNs in the mobile Kotlin or plugin" 'apns' "$SVC_KT" "$MAIN_KT" "$PUSH_RS"
+grep_bad "yagni: no WebPush in the mobile Rust glue" 'webpush' "$root"/mobile/src-tauri/src/*.rs
+
+# ── verdict ──────────────────────────────────────────────────────────────
+
+echo
+echo "android-push-contracts: $PASS passed, $FAIL failed"
+if [ "$FAIL" -ne 0 ]; then
+    printf 'failing checks:\n%s\n' "$FAILED"
+    exit 1
+fi
+exit 0

@@ -26,6 +26,13 @@
 # mobile/tests/sidestore-contracts.sh and are invoked from here too —
 # same single-entry-point rule.
 #
+# The production Android native FCM bridge locks (manifest push surface,
+# gradle google-services pins, Kotlin token/preference ownership, the
+# narrow PushPlugin surface, the GOOGLE_SERVICES_JSON_B64
+# decode/cleanup fixture tests, Make/workflow secret wiring) live in
+# mobile/tests/android-push-contracts.sh and are invoked from here too —
+# same single-entry-point rule.
+#
 # Runs NO docker, NO cargo, NO network: pure file greps.
 #
 # Run:  sh mobile/tests/contracts.sh        (from the repo root, or anywhere)
@@ -282,6 +289,19 @@ if [ -f "$script_dir/sidestore-contracts.sh" ]; then
     fi
 else
     bad "mobile/tests/sidestore-contracts.sh exists"
+fi
+
+# ── Android native push (delegates to android-push-contracts.sh) ─────────
+# Same pattern: its own ✅/❌ lines and counters; its exit status folds
+# into this verdict.
+if [ -f "$script_dir/android-push-contracts.sh" ]; then
+    if sh "$script_dir/android-push-contracts.sh"; then
+        ok "android-push-contracts: native FCM bridge locks pass"
+    else
+        bad "android-push-contracts: native FCM bridge locks failing (see ❌ above)"
+    fi
+else
+    bad "mobile/tests/android-push-contracts.sh exists"
 fi
 
 # ── verdict ──────────────────────────────────────────────────────────────
