@@ -477,7 +477,7 @@ impl TestRelay {
     }
 
     pub async fn spawn_idp_scheme(idp: FakeIdp, app_scheme: Option<String>) -> Self {
-        Self::spawn_idp_scheme_push(idp, app_scheme, None).await
+        Self::spawn_idp_scheme_push(idp, app_scheme, None, None).await
     }
 
     /// Relay with an injected fake `PushSender` (push-notify slice): the push
@@ -489,15 +489,28 @@ impl TestRelay {
             FakeIdp::spawn(false).await,
             None,
             Some(Arc::new(sender.clone()) as Arc<dyn peakbot_relay::PushSender>),
+            None,
         )
         .await;
         (t, sender)
+    }
+
+    /// Relay wired with the REAL `FcmPushSender` (push-sender slice):
+    /// `cfg.fcm` is set and NO sender is injected, so `serve_with_push`
+    /// constructs the real sender from `cfg.fcm` — the production wiring.
+    /// The synthetic credentials' `token_uri` points the sender's OAuth side
+    /// at the caller's fake; the FCM side uses the production constant base.
+    pub async fn spawn_with_fcm(creds_json: &str) -> Self {
+        let fcm = peakbot_relay::config::FcmCredentials::from_json(creds_json)
+            .expect("valid synthetic credentials");
+        Self::spawn_idp_scheme_push(FakeIdp::spawn(false).await, None, None, Some(fcm)).await
     }
 
     async fn spawn_idp_scheme_push(
         idp: FakeIdp,
         app_scheme: Option<String>,
         push: Option<Arc<dyn peakbot_relay::PushSender>>,
+        fcm: Option<peakbot_relay::config::FcmCredentials>,
     ) -> Self {
         Self::raise_fd_limit();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -517,7 +530,7 @@ impl TestRelay {
                 client_id: peakbot_relay::config::ClientId(idp.client_id.clone()),
                 client_secret: peakbot_relay::config::ClientSecret::new(idp.client_secret.clone()),
             }],
-            fcm: None,
+            fcm,
         };
         let relay = Some(
             peakbot_relay::serve_with_push(cfg.clone(), listener, push.clone())
