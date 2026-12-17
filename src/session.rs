@@ -63,10 +63,12 @@ pub struct SessionDeps {
     /// The upload store, built once at boot from `general.uploads` (the
     /// limits are boot-only). Cloned into each session's `StateManager`.
     pub uploads: crate::attachments::UploadStore,
-    /// The turn-end channel, built once at boot; `None` iff
-    /// `general.notifications.enabled` is false. Cloned into each session's
-    /// `StateManager`; in-process consumers `subscribe()` here.
-    pub turn_ends: Option<crate::notify::TurnEndTx>,
+    /// The turn-end channel, built once at boot for EVERY notification
+    /// setting (always-channel: the SSE feed's 404 gate is the config, not
+    /// the channel — the push forwarder consumes it independently).
+    /// Cloned into each session's `StateManager`; in-process consumers
+    /// `subscribe()` here.
+    pub turn_ends: crate::notify::TurnEndTx,
 }
 
 /// One running, independent agent: its `StateManager` (Model), the write
@@ -111,7 +113,7 @@ pub fn create_session(deps: &SessionDeps, resume: Option<Uuid>) -> Result<Sessio
     let state_manager = StateManager::new_arc_for_session(
         deps.storage.clone(),
         deps.uploads.clone(),
-        deps.turn_ends.clone(),
+        Some(deps.turn_ends.clone()),
     );
 
     // ── Per-session cwd ──────────────────────────────────────────────────────
@@ -346,8 +348,9 @@ profiles:
                 crate::attachments::UploadStore::default_root(),
                 crate::config::UploadsConfig::default(),
             ),
-            // Mirrors the default `general.notifications.enabled: true`.
-            turn_ends: Some(crate::notify::turn_end_channel()),
+            // Always-channel: the channel exists for every notification
+            // setting; the SSE feed's gate is the config, not this field.
+            turn_ends: crate::notify::turn_end_channel(),
         }
     }
 }
@@ -506,11 +509,7 @@ mod tests {
     #[tokio::test]
     async fn create_session_wires_the_shared_channel() {
         let deps = test_deps(Some(Arc::new(InMemoryStorage::default())));
-        let mut rx = deps
-            .turn_ends
-            .clone()
-            .expect("test_deps mirrors the default enabled: true")
-            .subscribe();
+        let mut rx = deps.turn_ends.subscribe();
 
         let session = create_session(&deps, None).expect("create_session");
         let convo = session.conversation_id;

@@ -15,7 +15,9 @@
 //! letter with an arbitrary `from` — the design's "tamper the relay DB"
 //! case 6), `set_entries`/`append_entry` (fork/genesis-mismatch case 6),
 //! `drop_all_sockets` (reconnect case), `hold_ws` (deterministic
-//! `Connecting` state).
+//! `Connecting` state), `hold_notify`/`release_notify` + `notify_hits`/
+//! `notify_requests`/`set_notify_status` (the turn-end push forwarder's
+//! `/push/notify` recorder: arrivals, statuses, hold/release stepping).
 
 #![allow(dead_code)]
 

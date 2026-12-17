@@ -283,16 +283,43 @@ mod tests {
         drop(resp);
     }
 
+    /// Deps from a config with `general.notifications.enabled: false`,
+    /// built through the REAL boot path.
+    fn disabled_deps() -> Arc<crate::session::SessionDeps> {
+        let text = "providers:\n  - name: p\n    type: openai\n    api_key: k\n    models:\n      - name: m1\n        alias: a\nprofiles:\n  p:\n    agents:\n      a:\n        model: a\ngeneral:\n  conversation:\n    auto_save: false\n  notifications:\n    enabled: false\n";
+        let config = crate::config::resolve::Config::parse(
+            crate::config::resolve::Source {
+                path: std::path::Path::new("/global/config.yaml"),
+                text,
+            },
+            None,
+            &crate::config::resolve::ParseCtx { known_skills: &[] },
+        )
+        .expect("fixture config must parse");
+        crate::boot::session_deps(
+            config,
+            crate::skills::SkillRegistry::default(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
     #[tokio::test]
     async fn disabled_returns_404() {
-        let mut deps = test_deps(None);
-        deps.turn_ends = None; // `general.notifications.enabled: false`
-        let (addr, _) = spawn(Arc::new(deps), "s3cret").await;
+        // The SSE gate is `general.notifications.enabled`, NOT the channel's
+        // presence: the always-channel design (turn-end push) keeps the
+        // channel even when notifications are off — the push forwarder
+        // consumes it — and the router merge keys off the config. Built
+        // through `boot::session_deps` (the real boot path) so this test
+        // pins the config gate, era-independent.
+        let (addr, _) = spawn(disabled_deps(), "s3cret").await;
         let resp = open_stream(addr).await;
         assert_eq!(
             resp.status(),
             StatusCode::NOT_FOUND,
-            "no channel ⇒ no route ⇒ the /api catch-all 404s"
+            "notifications off ⇒ no feed route ⇒ the /api catch-all 404s"
         );
         let body = resp.text().await.unwrap();
         assert!(

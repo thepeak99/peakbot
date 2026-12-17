@@ -200,7 +200,7 @@ fn deps_with_config(cfg: Config, pin: Option<&str>) -> Arc<SessionDeps> {
         storage: None,
         profile_pin: pin.map(str::to_string),
         uploads: UploadStore::new(UploadStore::default_root(), UploadsConfig::default()),
-        turn_ends: None,
+        turn_ends: peakbot::notify::turn_end_channel(),
     })
 }
 

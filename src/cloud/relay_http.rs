@@ -294,6 +294,35 @@ pub async fn push_request(
     Ok(())
 }
 
+/// `POST {origin}/push/notify` — the turn-end ping. Bearer = the stored
+/// session token; the body is ZERO bytes (only the ping's timing crosses,
+/// never content). Whole-send timeout 5 s, any 2xx is success, no retries.
+pub async fn push_notify_request(
+    http: &RelayHttp,
+    bearer: &SessionToken,
+) -> Result<(), CloudError> {
+    let url = http
+        .origin()
+        .join("push/notify")
+        .map_err(|e| CloudError::Io(e.to_string()))?;
+    let client = http.client().await?;
+    let req = client
+        .post(url)
+        .header("Authorization", format!("Bearer {}", bearer.as_str()))
+        .send();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), req)
+        .await
+        .map_err(|_| CloudError::Io("relay /push/notify timed out".into()))?
+        .map_err(|e| CloudError::Io(describe_error(&e)))?;
+    if !resp.status().is_success() {
+        return Err(CloudError::Io(format!(
+            "relay /push/notify answered {}",
+            resp.status()
+        )));
+    }
+    Ok(())
+}
+
 /// Flatten an error and its source chain into one message, so a TLS cause
 /// buried under reqwest's "error sending request" surface still reads as a
 /// certificate/verification failure.

@@ -14,6 +14,7 @@ pub mod link;
 pub mod login;
 pub mod migrate;
 pub mod push;
+pub mod push_forwarder;
 pub mod relay_http;
 pub mod resume_plan;
 pub mod session;

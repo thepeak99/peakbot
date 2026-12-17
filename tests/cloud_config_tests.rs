@@ -90,6 +90,7 @@ fn def(relay: &str, ca: Option<&str>) -> CloudDef {
     CloudDef {
         relay: relay.to_string(),
         ca: ca.map(str::to_string),
+        push: false,
     }
 }
 

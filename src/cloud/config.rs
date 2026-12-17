@@ -21,15 +21,22 @@ use url::Url;
 
 use crate::config::remote::{Endpoint, RemoteFieldError};
 
-/// The raw `general.cloud` block. `deny_unknown_fields`: there are no other
-/// knobs (backoff, timeouts and limits are constants). There is no
-/// `enabled: false` — delete the block to disable.
+/// The raw `general.cloud` block. `deny_unknown_fields`: the only knobs
+/// are `relay`, `ca` and the `push` opt-in (backoff, timeouts and limits
+/// are constants). There is no `enabled: false` — delete the block to
+/// disable.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CloudDef {
     pub relay: String,
     #[serde(default)]
     pub ca: Option<String>,
+    /// Turn-end push forwarder: explicit per-server opt-in, default OFF.
+    /// On ⇒ every real turn end sends one bounded empty-body
+    /// `POST /push/notify` (privacy + bandwidth: off ⇒ zero requests).
+    /// Boot-only — there is no Settings UI and no reload path.
+    #[serde(default)]
+    pub push: bool,
 }
 
 /// The parsed cloud config. `state_dir` is derived at the boundary

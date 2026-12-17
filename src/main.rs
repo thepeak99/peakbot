@@ -818,12 +818,13 @@ fn web_facts(
 /// it until Ctrl+C.
 async fn run_web(web: WebBoot, session: WebSession) -> Result<()> {
     // PR-C §B: the cloud boot reads the same config the session carries.
-    let cloud_config = match &session {
-        WebSession::Ready(deps) => Some(deps.config.clone()),
+    // `turn_ends` is cloned alongside — `web_boot` MOVES the deps.
+    let cloud_boot = match &session {
+        WebSession::Ready(deps) => Some((deps.config.clone(), deps.turn_ends.clone())),
         WebSession::NeedsSetup { .. } => None,
     };
     let mut ui = peakbot::boot::web_boot(web, session)?;
-    if let Some(config) = cloud_config
+    if let Some((config, turn_ends)) = cloud_boot
         && let Some(handle) = peakbot::boot::boot_cloud(
             &config,
             cloud_state_dir()?,
@@ -832,7 +833,10 @@ async fn run_web(web: WebBoot, session: WebSession) -> Result<()> {
             ui.cloud_inbound(),
         )
     {
-        ui = ui.with_cloud(Some(handle));
+        ui = ui.with_cloud(Some(handle.clone()));
+        // Turn-end push: ONE detached consumer task (the JoinHandle is
+        // dropped on purpose; shutdown is channel Closed / process exit).
+        peakbot::boot::spawn_push_forwarder(&config, &turn_ends, Some(&handle));
     }
     ui.init().await?;
     ui.run().await?;

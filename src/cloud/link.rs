@@ -605,6 +605,15 @@ impl CloudHandle {
         relay_http::push_request(&self.relay, reqwest::Method::DELETE, &bearer, token).await
     }
 
+    /// One turn-end ping: `POST {origin}/push/notify`, Bearer = the stored
+    /// session token, zero-byte body. Takes NO event — content cannot cross
+    /// the boundary, only the turn end's timing. Same Active + token gate
+    /// as [`CloudHandle::push_register`].
+    pub async fn push_notify(&self) -> Result<(), CloudError> {
+        let bearer = self.push_bearer()?;
+        relay_http::push_notify_request(&self.relay, &bearer).await
+    }
+
     /// The Active gate + the stored session token, checked BEFORE any push
     /// request: a non-Active or tokenless device hits the relay zero times.
     fn push_bearer(&self) -> Result<SessionToken, CloudError> {

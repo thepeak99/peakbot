@@ -44,6 +44,19 @@ pub struct PushRequest {
     pub body: Option<serde_json::Value>,
 }
 
+/// One `POST /push/notify` arrival, as the client serialized it.
+/// The contract is a ZERO-BYTE body (no content crosses the boundary), so
+/// the raw bytes are recorded — nothing is parsed.
+#[derive(Debug, Clone)]
+pub struct NotifyRequest {
+    pub method: String,
+    pub path: String,
+    /// Raw `Authorization` header value (e.g. `Bearer xyz`), if present.
+    pub authorization: Option<String>,
+    /// The raw body bytes — asserted empty by the wire tests.
+    pub raw_body: Vec<u8>,
+}
+
 /// One in-flight `/login` flow (relay-design §4.1).
 struct Flow {
     challenge: String,
@@ -103,6 +116,16 @@ struct Inner {
     /// (the 5 s timeout contract).
     push_hold: AtomicBool,
     push_release: tokio::sync::Notify,
+    /// Every `/push/notify` arrival, in arrival order (incl. held ones).
+    notify_requests: std::sync::Mutex<Vec<NotifyRequest>>,
+    /// Total `/push/notify` arrivals ever (zero-hit assertions read this).
+    notify_hits: AtomicUsize,
+    /// The status `/push/notify` answers (default 204); per-test 429/500.
+    notify_status: AtomicUsize,
+    /// When set, `/push/notify` handlers block until `release_notify()`
+    /// (the hold/release stepping of the sequential-consumer tests).
+    notify_hold: AtomicBool,
+    notify_release: tokio::sync::Notify,
 }
 
 impl Inner {
@@ -209,6 +232,11 @@ impl FakeRelay {
             push_status: AtomicUsize::new(204),
             push_hold: AtomicBool::new(false),
             push_release: tokio::sync::Notify::new(),
+            notify_requests: Default::default(),
+            notify_hits: AtomicUsize::new(0),
+            notify_status: AtomicUsize::new(204),
+            notify_hold: AtomicBool::new(false),
+            notify_release: tokio::sync::Notify::new(),
         });
         let app = router(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -341,6 +369,40 @@ impl FakeRelay {
         self.inner.push_release.notify_waiters();
     }
 
+    /// Total `/push/notify` arrivals ever (zero-hit assertions read this).
+    pub fn notify_hits(&self) -> usize {
+        self.inner.notify_hits.load(Ordering::SeqCst)
+    }
+
+    /// Every `/push/notify` arrival, in arrival order (incl. held ones).
+    pub fn notify_requests(&self) -> Vec<NotifyRequest> {
+        self.inner
+            .notify_requests
+            .lock()
+            .expect("notify_requests")
+            .clone()
+    }
+
+    /// The status `/push/notify` answers (default 204).
+    pub fn set_notify_status(&self, code: u16) {
+        self.inner
+            .notify_status
+            .store(code as usize, Ordering::SeqCst);
+    }
+
+    /// Hold every subsequent `/push/notify` request until `release_notify()`
+    /// (the 5 s timeout and sequential-consumer seams).
+    pub fn hold_notify(&self) {
+        self.inner.notify_hold.store(true, Ordering::SeqCst);
+    }
+
+    /// Release the held `/push/notify` handler(s). `notify_waiters` wakes
+    /// only the waiters parked RIGHT NOW, so tests that step through held
+    /// requests poll this (see `release_until` in `turn_end_push_tests`).
+    pub fn release_notify(&self) {
+        self.inner.notify_release.notify_waiters();
+    }
+
     /// Revoke a token (the 401 → `LoggedOut{Expired}` test).
     pub fn revoke_token(&self, token: &str) {
         self.inner.tokens.lock().expect("tokens").remove(token);
@@ -446,6 +508,7 @@ fn router(inner: Arc<Inner>) -> Router {
                 .post(push_token)
                 .delete(push_token),
         )
+        .route("/push/notify", post(push_notify))
         .with_state(inner)
 }
 
@@ -594,6 +657,47 @@ async fn push_token(
         inner.push_release.notified().await;
     }
     let status = inner.push_status.load(Ordering::SeqCst) as u16;
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NO_CONTENT);
+    if status == StatusCode::NO_CONTENT {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    (status, axum::body::Body::empty()).into_response()
+}
+
+/// `POST /push/notify` — records (method, path, Authorization, RAW body)
+/// on arrival, then answers `notify_status` (default 204). Held while
+/// `notify_hold` is set, so the client's 5 s timeout and the sequential
+/// consumer's hold/release stepping are testable. The body is NOT parsed:
+/// the contract is zero bytes, and parsing would hide a non-empty surprise.
+async fn push_notify(
+    State(inner): State<Arc<Inner>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    inner.notify_hits.fetch_add(1, Ordering::SeqCst);
+    let bytes = axum::body::to_bytes(body, 16 * 1024)
+        .await
+        .unwrap_or_default();
+    let req = NotifyRequest {
+        method: method.as_str().to_string(),
+        path: uri.path().to_string(),
+        authorization: headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        raw_body: bytes.to_vec(),
+    };
+    inner
+        .notify_requests
+        .lock()
+        .expect("notify_requests")
+        .push(req);
+    if inner.notify_hold.load(Ordering::SeqCst) {
+        inner.notify_release.notified().await;
+    }
+    let status = inner.notify_status.load(Ordering::SeqCst) as u16;
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NO_CONTENT);
     if status == StatusCode::NO_CONTENT {
         return StatusCode::NO_CONTENT.into_response();
