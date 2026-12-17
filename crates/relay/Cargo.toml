@@ -2,8 +2,8 @@
 # Workspace member, NOT a default-member: plain `cargo build/test/clippy` stays on
 # the root crate; always address this crate with `-p peakbot-relay`.
 #
-# SKELETON (TDD): the lib and binary compile; every behaviour is `todo!()`.
-# Integration tests in tests/ are RED on purpose until the implementation lands.
+# TDD: pass A (config/store/OIDC/HTTP/`/ws` auth) and pass B (conn/chain/
+# mailbox) are implemented; each new slice starts RED (tests first).
 [package]
 name = "peakbot-relay"
 version = "0.1.0"

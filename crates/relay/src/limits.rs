@@ -23,5 +23,12 @@ pub const MAX_SOCKETS_PER_ACCOUNT: usize = 32;
 pub const MAX_SOCKETS: usize = 4096;
 /// Sweeper period (design §5.6).
 pub const SWEEP_INTERVAL: u64 = 60;
+/// Distinct FCM tokens per account; the 11th NEW token → 409, an existing
+/// token still upserts at the cap (push-token registry slice).
+pub const MAX_PUSH_TOKENS_PER_ACCOUNT: usize = 10;
+/// Max FCM token length in chars. FCM tokens are opaque, so this is a
+/// generous boundary with headroom for future token formats (today's run
+/// ~163 chars), not a charset claim.
+pub const MAX_PUSH_TOKEN_LEN: usize = 4096;
 /// Per-IdP-request timeout (design §5.6).
 pub const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

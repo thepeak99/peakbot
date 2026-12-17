@@ -14,7 +14,7 @@ use rusqlite::OptionalExtension as _;
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::limits::SESSION_TTL;
+use crate::limits::{MAX_PUSH_TOKENS_PER_ACCOUNT, SESSION_TTL};
 
 /// Account row id (design §3.3).
 pub type AccountId = i64;
@@ -123,8 +123,9 @@ pub enum ResetError {
     Db(String),
 }
 
-/// Schema version the binary knows (design §3.2: migration 1).
-const SCHEMA_VERSION: i64 = 1;
+/// Schema version the binary knows: v1 = the original schema (frozen),
+/// v2 = the push-token registry.
+const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE schema_version (version INTEGER NOT NULL);
@@ -166,6 +167,22 @@ CREATE INDEX letters_by_active ON letters(active_id);
 UPDATE schema_version SET version = 1;
 "#;
 
+/// v2: the account-scoped FCM token registry. No `WITHOUT ROWID` — callers
+/// read it with `ORDER BY rowid`.
+const MIGRATION_2: &str = r#"
+CREATE TABLE push_tokens (
+  account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  token        TEXT NOT NULL,
+  session_hash BLOB NOT NULL,
+  PRIMARY KEY (account_id, token));
+UPDATE schema_version SET version = 2;
+"#;
+
+/// Stepwise migrations: entry N runs ONLY when the stored version is below
+/// N, so a v1 DB upgrades with v2 alone, a fresh DB runs both, and a v2
+/// restart runs none.
+const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_1), (2, MIGRATION_2)];
+
 /// Map a rusqlite failure: `SQLITE_BUSY` under the exclusive lock is the
 /// "another relay owns the DB" condition (design §1).
 fn map_open_err(e: rusqlite::Error) -> OpenError {
@@ -204,7 +221,7 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(map_open_err)?;
-        let version: i64 = if has_table == 0 {
+        let mut version = if has_table == 0 {
             0
         } else {
             conn.query_row("SELECT version FROM schema_version", [], |r| r.get(0))
@@ -215,13 +232,17 @@ impl Store {
                 "db schema {version} is newer than the binary ({SCHEMA_VERSION})"
             )));
         }
-        if version < SCHEMA_VERSION {
+        for &(target, sql) in MIGRATIONS {
+            if version >= target {
+                continue;
+            }
             let tx = conn
                 .transaction()
                 .map_err(|e| OpenError::Migrate(e.to_string()))?;
-            tx.execute_batch(MIGRATION_1)
+            tx.execute_batch(sql)
                 .and_then(|_| tx.commit())
                 .map_err(|e| OpenError::Migrate(e.to_string()))?;
+            version = target;
         }
         Ok(Self {
             conn,
@@ -293,6 +314,55 @@ impl Store {
         self.conn.execute(
             "DELETE FROM sessions WHERE token_hash = ?1",
             rusqlite::params![token_hash],
+        )?;
+        // Logout is the explicit revocation path: tokens registered under
+        // this session stop pinging with it. Expiry alone keeps them.
+        self.conn.execute(
+            "DELETE FROM push_tokens WHERE session_hash = ?1",
+            rusqlite::params![token_hash],
+        )?;
+        Ok(())
+    }
+
+    /// Register an FCM token for the account: upsert on `(account_id,
+    /// token)`, refreshing `session_hash`. `Ok(true)` = the account is at
+    /// the cap and this token is NEW (→ 409); an existing token upserts even
+    /// at the cap.
+    pub fn upsert_push_token(
+        &mut self,
+        acct: AccountId,
+        token: &str,
+        session_hash: [u8; 32],
+    ) -> rusqlite::Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM push_tokens WHERE account_id = ?1 AND token = ?2",
+            rusqlite::params![acct, token],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            let n: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM push_tokens WHERE account_id = ?1",
+                [acct],
+                |r| r.get(0),
+            )?;
+            if n as usize >= MAX_PUSH_TOKENS_PER_ACCOUNT {
+                return Ok(true);
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO push_tokens (account_id, token, session_hash) VALUES (?1, ?2, ?3)
+             ON CONFLICT (account_id, token) DO UPDATE SET session_hash = excluded.session_hash",
+            rusqlite::params![acct, token, session_hash],
+        )?;
+        Ok(false)
+    }
+
+    /// Delete the caller account's token row. An absent or other-account
+    /// token is a no-op — the route never becomes an oracle.
+    pub fn delete_push_token(&mut self, acct: AccountId, token: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM push_tokens WHERE account_id = ?1 AND token = ?2",
+            rusqlite::params![acct, token],
         )?;
         Ok(())
     }
@@ -765,6 +835,10 @@ pub fn reset_account(db: &Path, issuer: &str, subject: &str) -> Result<ResetRepo
     tx.execute("DELETE FROM pending_devices WHERE account_id = ?1", [id])
         .map_err(db_err)?;
     tx.execute("DELETE FROM sessions WHERE account_id = ?1", [id])
+        .map_err(db_err)?;
+    // Reset keeps the account row, so the FK cascade never fires: without
+    // this the tokens would survive a reset and keep pinging the account.
+    tx.execute("DELETE FROM push_tokens WHERE account_id = ?1", [id])
         .map_err(db_err)?;
     tx.commit().map_err(db_err)?;
     Ok(report)
