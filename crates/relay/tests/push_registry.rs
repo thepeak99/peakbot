@@ -506,6 +506,35 @@ async fn push_account_deletion_cascades_token_rows() {
     );
 }
 
+// ------------------------------------------------ 6b. account reset boundary
+
+#[tokio::test]
+async fn push_reset_account_removes_all_its_tokens_only() {
+    // `reset_account` is the revocation/reset boundary: it deletes the
+    // sessions but RETAINS the account row, so the FK cascade never fires —
+    // the reset itself must delete the tokens, or they stay orphaned and
+    // keep pinging a phone the user just reset.
+    let mut t = TestRelay::spawn().await;
+    let x1 = t.login("push-reset-x").await; // account X, session 1
+    let x2 = t.login("push-reset-x").await; // account X, session 2
+    t.push_post(Some(&x1), serde_json::json!({ "token": "tok-x1" }))
+        .await;
+    t.push_post(Some(&x2), serde_json::json!({ "token": "tok-x2" }))
+        .await;
+    let y = t.login("push-reset-y").await; // account Y — must stay untouched
+    t.push_post(Some(&y), serde_json::json!({ "token": "tok-y" }))
+        .await;
+    t.shutdown_all().await; // reset needs the relay stopped (exclusive DB lock)
+    peakbot_relay::reset_account(t.db_path(), &t.idp.url, "push-reset-x").expect("reset ok");
+    let rows = push_rows(&mut t).await;
+    let tokens: Vec<&str> = rows.iter().map(|r| r.token.as_str()).collect();
+    assert_eq!(
+        tokens,
+        vec!["tok-y"],
+        "reset deletes ALL of account X's tokens (both sessions); other accounts untouched"
+    );
+}
+
 // --------------------------------------------------- 7. logout removes its own rows
 
 #[tokio::test]
