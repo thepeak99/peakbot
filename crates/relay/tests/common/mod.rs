@@ -1,8 +1,7 @@
 //! TDD harness for the `peakbot-relay` integration tests (design §9.1).
 //!
-//! Helpers are real code; the relay under test is a `todo!()` skeleton, so
-//! every integration test in `tests/` fails on purpose (RED) until the
-//! implementation lands.
+//! Helpers are real code driving the relay in-process; each slice's tests are
+//! the executable contract, RED until that slice's implementation lands.
 //!
 //! Components:
 //! - [`FakeIdp`]: in-test axum OIDC issuer (discovery, JWKS, token endpoint).
@@ -659,6 +658,40 @@ impl TestRelay {
     pub async fn logout(&self, token: Option<&str>) -> reqwest::Response {
         let mut req = self.http.post(format!("{}/logout", self.url()));
         if let Some(tok) = token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        req.send().await.unwrap()
+    }
+
+    /// `POST /push/token` with an optional account-bearer token and a JSON
+    /// body (push-token registry slice).
+    pub async fn push_post(
+        &self,
+        bearer: Option<&str>,
+        body: serde_json::Value,
+    ) -> reqwest::Response {
+        let mut req = self
+            .http
+            .post(format!("{}/push/token", self.url()))
+            .json(&body);
+        if let Some(tok) = bearer {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        req.send().await.unwrap()
+    }
+
+    /// `DELETE /push/token` — a body-carrying DELETE with the same contract
+    /// as the POST half.
+    pub async fn push_delete(
+        &self,
+        bearer: Option<&str>,
+        body: serde_json::Value,
+    ) -> reqwest::Response {
+        let mut req = self
+            .http
+            .delete(format!("{}/push/token", self.url()))
+            .json(&body);
+        if let Some(tok) = bearer {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
         req.send().await.unwrap()
