@@ -272,6 +272,7 @@ async fn dev_relay_e2e_login_chain() {
             client_id: ClientId(client_id.clone()),
             client_secret: ClientSecret::new(client_secret.clone()),
         }],
+        fcm: None,
     };
     let relay = peakbot_relay::serve(cfg, listener).await.expect("serve");
 

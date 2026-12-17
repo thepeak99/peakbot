@@ -15,7 +15,10 @@ pub mod http;
 pub mod hub;
 pub mod limits;
 pub mod oidc;
+pub mod push;
 pub mod store;
+
+pub use push::{FcmPushSender, PushError, PushSender};
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -63,12 +66,29 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// socket. Callers that want to add custom routes (e.g. /probe) and serve on
 /// their own listener use this; the production entry point is `serve`.
 pub async fn build_app(cfg: config::Config) -> anyhow::Result<(axum::Router, RelayHandle)> {
+    build_app_with_push(cfg, None).await
+}
+
+async fn build_app_with_push(
+    cfg: config::Config,
+    injected: Option<std::sync::Arc<dyn push::PushSender>>,
+) -> anyhow::Result<(axum::Router, RelayHandle)> {
     let addr = cfg.bind;
     let path = cfg.db.clone();
     let store = tokio::task::spawn_blocking(move || store::Store::open(&path))
         .await?
         .map_err(|e| anyhow::anyhow!("open db: {e:?}"))?;
     let db = store::Db::new(store);
+    let push: Option<std::sync::Arc<dyn push::PushSender>> = match (injected, cfg.fcm.clone()) {
+        (Some(sender), _) => Some(sender),
+        (None, Some(creds)) => Some(std::sync::Arc::new(push::FcmPushSender::new(
+            creds,
+            db.clone(),
+            push::OUTBOUND_TIMEOUT,
+            push::FCM_BASE,
+        )?)),
+        (None, None) => None,
+    };
     let hub = hub::Hub::new();
     let logins = http::Logins::new();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -83,6 +103,8 @@ pub async fn build_app(cfg: config::Config) -> anyhow::Result<(axum::Router, Rel
         hub: hub.clone(),
         logins: logins.clone(),
         shutdown: shutdown_rx.clone(),
+        push,
+        notify: http::NotifyWindows::new(),
     };
     let app = http::router(state);
     let sweeper = {
@@ -117,8 +139,18 @@ pub async fn serve(
     cfg: config::Config,
     listener: tokio::net::TcpListener,
 ) -> anyhow::Result<RelayHandle> {
+    serve_with_push(cfg, listener, None).await
+}
+
+/// `serve` with an optional injected sender (tests); when `None`, a configured
+/// `cfg.fcm` builds the real FCM sender before the listener starts serving.
+pub async fn serve_with_push(
+    cfg: config::Config,
+    listener: tokio::net::TcpListener,
+    push: Option<std::sync::Arc<dyn PushSender>>,
+) -> anyhow::Result<RelayHandle> {
     let addr = listener.local_addr()?;
-    let (app, mut handle) = build_app(cfg).await?;
+    let (app, mut handle) = build_app_with_push(cfg, push).await?;
     handle.addr = addr;
     let server_stop = handle.shutdown.subscribe();
     let server = tokio::spawn(async move {
