@@ -41,6 +41,10 @@ pub enum UiAction {
         attachments: Vec<uuid::Uuid>,
     },
 
+    /// Send literal prompt text to the agent, bypassing slash-command
+    /// classification and attachment collection entirely (`/new` is text).
+    SendPrompt(String),
+
     /// Request the agent to stop (Esc key).
     RequestStop,
 

@@ -1185,12 +1185,19 @@ impl StateManager {
     ///
     /// **#183**: also re-mints the per-turn cancellation token on every
     /// `true` write, so a Stop that fires while idle cannot poison the next
-    /// turn (design D-D, invariant I1). Lock discipline: the `turn_cancel`
-    /// write is taken after the `state` guard is released — never nested.
+    /// turn (design D-D, invariant I1). The re-mint happens *before* the
+    /// `state` guard is taken (the two locks are never nested), so an
+    /// observer that sees `is_running == true` can never read the prior
+    /// turn's token — the run-mode stop driver relies on that ordering.
     ///
     /// Turns go through `begin_turn`/`end_turn`; this is the raw flag
     /// (commands, tests) and never publishes a turn-end event.
     pub fn set_running(&self, running: bool) {
+        if running {
+            // Mint before the state write so `is_running == true` can never
+            // expose the prior turn's token to a concurrent Stop.
+            *self.turn_cancel.write().unwrap() = CancellationToken::new();
+        }
         {
             let mut state = self.state.write().unwrap();
             state.is_running = running;
@@ -1205,11 +1212,6 @@ impl StateManager {
                 state.status_message = None;
             }
             self.notify_update(&state);
-        }
-        if running {
-            // Freshness (D-D): every start gets a never-cancelled token so a
-            // stale flag from a prior turn can't carry into this one.
-            *self.turn_cancel.write().unwrap() = CancellationToken::new();
         }
     }
 

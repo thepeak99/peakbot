@@ -235,6 +235,17 @@ peakbot> what's in [img:~/screenshots/error.png]?
 peakbot> compare [img:/tmp/before.png] and [img:/tmp/after.png]
 ```
 
+### One-shot mode (`peakbot run`)
+
+Run one prompt and get a machine-readable result — for scripts and automation (host edition only):
+
+```bash
+echo "what's in src/main.rs?" | peakbot run
+peakbot run --profile dev --agent team -c "summarize the logs"
+```
+
+The prompt is read from stdin by default, or via `-c`/`--prompt TEXT` to keep it out of the command line. Each run creates one fresh conversation with the profile's usual tools, MCP servers and subagents. The result is exactly one JSON line on stdout — `v`, `conversation_id`, cumulative `usage` (tokens and cost across the whole run), and `outcome` with `response` or `error`; all logs go to stderr. Exit codes: `0` ok, `1` turn error, `2` usage/config error, `3` stopped by Ctrl+C/SIGTERM.
+
 ---
 
 ## 📦 Install & Service

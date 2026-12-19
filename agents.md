@@ -2,7 +2,7 @@
 
 ## Overview
 
-PeakBot is a single-agent coding assistant built with [Rig](https://github.com/0xPlaygrounds/rig) (`rig-core` v0.38). It runs a web UI by default and a terminal TUI (`peakbot --tui`) or NDJSON stdio frontend (`peakbot --stdio`), equipped with filesystem, shell, web fetch, and web search tools. It also supports dynamically loading tools from MCP (Model Context Protocol) servers and Agent Skills, conversation persistence, todo management, an event-driven hooks system for cost tracking, multi-agent teams (a profile's agents, each with optional subagents), a guided first-run setup in the web UI, and `peakbot install` / `peakbot service …` verbs for end-user install + start-at-login.
+PeakBot is a single-agent coding assistant built with [Rig](https://github.com/0xPlaygrounds/rig) (`rig-core` v0.38). It runs a web UI by default and a terminal TUI (`peakbot --tui`) or NDJSON stdio frontend (`peakbot --stdio`), plus a one-shot mode (`peakbot run`) for a single prompt with a machine-readable result, equipped with filesystem, shell, web fetch, and web search tools. It also supports dynamically loading tools from MCP (Model Context Protocol) servers and Agent Skills, conversation persistence, todo management, an event-driven hooks system for cost tracking, multi-agent teams (a profile's agents, each with optional subagents), a guided first-run setup in the web UI, and `peakbot install` / `peakbot service …` verbs for end-user install + start-at-login.
 
 ## Architecture
 
@@ -351,6 +351,23 @@ else).
 **TLS** (`--tls` or `general.web.tls: true`): PeakBot self-signs a long-lived CA in `dirs::cache_dir()/peakbot/tls/` (key 0600, never silently regenerated — delete the dir to rotate) and mints a fresh leaf each boot with SANs for loopback, the LAN IP, any bind IP, and `<hostname>.local`. The CA public cert is served at the tokenless route `GET /peakbot-ca.crt` for one-time install on phones (iOS additionally needs Settings → General → About → Certificate Trust Settings). TLS complements the token, never replaces it. Implementation: `src/ui/web/tls.rs` (`rcgen` + `rustls`/aws-lc-rs, no OpenSSL).
 
 **Testing the web UI**: `make dev` runs backend (`:8080`) + Vite HMR (`:5173`); drive it with the `playwright-cli` skill (accessibility snapshots, console logs, WS traces). For pure server-side WS probing, `websocat ws://localhost:7823/ws`.
+
+### One-shot run (`peakbot run`)
+
+`peakbot run` runs one prompt in a fresh conversation and exits with a machine-readable result — for scripts and automation. Host edition only.
+
+```bash
+peakbot run [--profile NAME] [--agent NAME] [-c|--prompt TEXT]
+```
+
+- **Prompt**: read from stdin (to EOF, strict UTF-8, must not be empty) by default; `-c`/`--prompt TEXT` takes it from the flag instead, so the prompt stays out of argv and shell history. A slash-prefixed prompt is literal — no slash command is interpreted.
+- **Selection**: `--profile` pins a global profile (repo profiles are ignored), `--agent` picks an agent inside it (default: the first agent of the first profile). The run builds one fresh conversation through the existing session machinery — the profile's tools, MCP servers, env, memory and vector store, and the agent's subagents, all as usual; `auto_save` is honored, so the conversation lands in the conversation list. No resume, no streaming, no internal timeout: the prompt is sent once and the process waits for the turn to settle — the external supervisor owns wall-clock.
+- **Result**: exactly one newline-terminated `v=1` JSON line on stdout:
+  ```json
+  {"v":1,"conversation_id":"<uuid>","usage":{"input_tokens":12,"output_tokens":34,"cost_usd":0.0012},"outcome":"ok","response":"…"}
+  ```
+  `usage` is cumulative across all model calls and all lanes. `outcome` is `"ok"` (with `response`, null for a blank reply), `"error"` (with `error`), or `"stopped"` (neither). All logs and diagnostics go to stderr, so stdout carries only the result line. Providers without hooks or cost tracking (e.g. Ollama) report zero usage.
+- **Exit codes**: `0` ok (including a blank reply), `1` failed turn, `2` usage/config/setup failure, `3` stopped by Ctrl+C or SIGTERM. Teardown is deterministic — the session and any live `bash_bg` PTY children are killed before the process exits.
 
 ## Cloud Mode (`src/cloud/`, `src/ui/web/cloud_api.rs`)
 

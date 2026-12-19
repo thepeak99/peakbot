@@ -24,7 +24,7 @@
 //! it runs under the lock without an `.await` — attaches are serialized (rare,
 //! per new connection) and the check-then-create is race-free.
 
-use crate::session::SessionDeps;
+use crate::session::{SessionDeps, SessionStart};
 use crate::{Session, UiAction, create_session};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -250,7 +250,11 @@ impl SessionRegistry {
 
         // Not active. `create_session` is total: it resumes `want` if it
         // exists on disk, else mints fresh. We key on the stable handle.
-        let session = create_session(&self.inner.deps, want)?;
+        let start = match want {
+            Some(id) => SessionStart::Resume(id),
+            None => SessionStart::Fresh,
+        };
+        let session = create_session(&self.inner.deps, start)?;
         let registered = Arc::new(RegisteredSession::new(session));
         registered.mark_attached();
         map.insert(registered.key, registered.clone());

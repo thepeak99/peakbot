@@ -267,6 +267,12 @@ impl SessionStats {
         self.requests.iter().map(|r| r.input_tokens).sum()
     }
 
+    /// Get the sum of all output tokens across all requests, symmetric with
+    /// `cumulative_input_tokens`.
+    pub fn cumulative_output_tokens(&self) -> u64 {
+        self.requests.iter().map(|r| r.output_tokens).sum()
+    }
+
     /// Get all request stats for detailed inspection.
     pub fn all_requests(&self) -> Vec<RequestStats> {
         self.requests.clone()

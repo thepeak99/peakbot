@@ -44,6 +44,8 @@ mod providers;
 #[cfg(feature = "host")]
 pub mod pty_runner;
 pub mod reasoning;
+#[cfg(feature = "host")]
+pub mod run;
 pub mod selection;
 pub mod session;
 pub mod skills;
@@ -85,7 +87,7 @@ pub use providers::{
 
 use rig_core::completion::{Message, PromptError};
 use rig_core::tool::ToolDyn;
-pub use session::{Session, SessionDeps, create_session};
+pub use session::{Session, SessionDeps, SessionStart, create_session};
 pub use skills::{SkillRegistry, load_default_skills};
 pub use state::StateManager;
 pub use storage::{ConversationStorage, FileStorage};
@@ -1572,6 +1574,21 @@ impl AgentRunner {
                                 .ok();
                         }
                     }
+                }
+
+                UiAction::SendPrompt(prompt) => {
+                    // Literal prompt seam: never classifies or collects
+                    // attachments, so `/new` reaches the model as user text.
+                    if let Some(ref sm) = state_manager {
+                        sm.increment_pending_input();
+                    }
+                    msg_tx
+                        .send(QueueMessage::UserMessage {
+                            text: prompt,
+                            attachments: Vec::new(),
+                        })
+                        .await
+                        .ok();
                 }
 
                 UiAction::RequestStop => {
