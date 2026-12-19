@@ -104,6 +104,12 @@ impl MockCompletionModel {
         *self.hang.lock().unwrap() = Some(dropped);
     }
 
+    /// Whether the one-shot armed hang (see [`Self::arm_hang`]) is still
+    /// waiting to be taken by the next completion.
+    pub fn hang_armed(&self) -> bool {
+        self.hang.lock().unwrap().is_some()
+    }
+
     /// Queue a mock response.
     ///
     /// Responses are returned in FIFO order.
@@ -199,14 +205,16 @@ impl CompletionModel for MockCompletionModel {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
-        // One scheduler tick so the event pump flushes the previous iteration's tool rows before this request's history is built.
-        tokio::task::yield_now().await;
         // Armed hang: pending forever; only a drop (cancellation) resolves it.
+        // Checked BEFORE the scheduler tick below so the hang future exists on
+        // the completion's first poll, not after a yield.
         let armed = self.hang.lock().unwrap().take();
         if let Some(dropped) = armed {
             HangUntilDropped { dropped }.await;
             unreachable!("the hang future resolves only when dropped");
         }
+        // One scheduler tick so the event pump flushes the previous iteration's tool rows before this request's history is built.
+        tokio::task::yield_now().await;
         // Record the request for test inspection
         self.recorded_requests
             .lock()

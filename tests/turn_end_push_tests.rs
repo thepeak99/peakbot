@@ -68,7 +68,7 @@ use peakbot::cloud::{CloudError, CloudState, CloudStateKind, SeedStore};
 use peakbot::config::errors::{ConfigErrors, ConfigFileKind, PathSeg};
 use peakbot::config::resolve::{Config, ParseCtx, Source, boot_only_diff};
 use peakbot::notify::{TurnOutcome, TurnSource, turn_end_channel};
-use peakbot::session::{Session, SessionDeps, create_session};
+use peakbot::session::{Session, SessionDeps, SessionStart, create_session};
 use peakbot::skills::SkillRegistry;
 use std::path::Path;
 use std::sync::Arc;
@@ -210,7 +210,7 @@ async fn forwarder(n: u8, name: &str) -> Fwd {
     let turn_ends = deps.turn_ends.clone();
     let fwd = spawn_push_forwarder(&deps.config, &turn_ends, Some(&dev.handle))
         .expect("push: true + handle ⇒ the consumer task");
-    let session = create_session(&deps, None).expect("create_session");
+    let session = create_session(&deps, SessionStart::Fresh).expect("create_session");
     Fwd { fake, fwd, session }
 }
 
@@ -398,7 +398,7 @@ async fn push_off_forwards_nothing_on_turn_end() {
         spawn_push_forwarder(&deps.config, &turn_ends, Some(&dev.handle)).is_none(),
         "push off ⇒ no task"
     );
-    let session = create_session(&deps, None).expect("create_session");
+    let session = create_session(&deps, SessionStart::Fresh).expect("create_session");
     end_one_turn(&session, TurnSource::User, TurnOutcome::Ok);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
@@ -423,7 +423,7 @@ async fn notifications_disabled_plus_push_on_still_forwards_one_notify() {
     let turn_ends = deps.turn_ends.clone();
     let fwd = spawn_push_forwarder(&deps.config, &turn_ends, Some(&dev.handle))
         .expect("push: true + handle ⇒ a consumer task");
-    let session = create_session(&deps, None).expect("create_session");
+    let session = create_session(&deps, SessionStart::Fresh).expect("create_session");
 
     end_one_turn(&session, TurnSource::User, TurnOutcome::Ok);
 

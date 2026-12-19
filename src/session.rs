@@ -22,6 +22,7 @@
 //! the teardown (verified `lib.rs` run_loop end).
 
 use crate::config::Config;
+use crate::config::resolve::{Bound, Catalog, Selection};
 use crate::tools::ShellKind;
 use crate::ui::app_state::WelcomeState;
 use crate::{
@@ -89,12 +90,112 @@ pub struct Session {
     _run_handle: JoinHandle<()>,
 }
 
+impl Session {
+    /// Deterministic teardown: consume the session, drop its `action_sender`
+    /// (the run loop's event loop observes the closed channel and unwinds
+    /// the teardown cascade — agent abort/await, interrupted tool close,
+    /// bg notify detach, bg clear/kill, conditional flush, bg bridge
+    /// abort), then join the `run_loop` task so the cascade has completed
+    /// by the time this resolves. Afterwards no spawned task retains an
+    /// action sender. Web/TUI/stdio keep their plain-drop behaviour; only
+    /// the one-shot driver needs the join.
+    pub async fn shutdown(self) -> Result<()> {
+        let run_handle = self._run_handle;
+        drop(self.action_sender);
+        run_handle
+            .await
+            .map_err(|e| anyhow::anyhow!("the run loop task failed during shutdown: {e}"))?;
+        Ok(())
+    }
+}
+
+/// How a new session's conversation and bound are chosen.
+#[derive(Debug)]
+pub enum SessionStart<'a> {
+    /// Mint a fresh conversation on the default (or pinned) profile.
+    Fresh,
+    /// Mint a fresh conversation on an explicit, strictly-resolved selection.
+    FreshAt(&'a Selection),
+    /// Adopt an existing persisted conversation (sticky-session reconnect).
+    Resume(Uuid),
+}
+
+/// Resolve a `FreshAt` selection strictly against the boot catalog: no
+/// overrides, no pin mismatch, no silent default, and local profiles only.
+fn resolve_fresh_selection(
+    catalog: &Catalog,
+    pin: Option<&str>,
+    selection: &Selection,
+) -> Result<Bound, String> {
+    if !selection.subagent_models.is_empty() {
+        let overrides: Vec<&str> = selection
+            .subagent_models
+            .keys()
+            .map(String::as_str)
+            .collect();
+        return Err(format!(
+            "selection '{}' › '{}' carries subagent model overrides ({}) — a fresh run does not accept them",
+            selection.profile,
+            selection.agent,
+            overrides.join(", ")
+        ));
+    }
+    if let Some(pin) = pin
+        && pin != selection.profile
+    {
+        return Err(format!(
+            "selection '{}' › '{}' contradicts --profile '{pin}' — only the pinned profile can run",
+            selection.profile, selection.agent
+        ));
+    }
+    if catalog.remote(&selection.profile).is_some() {
+        let available: Vec<&str> = catalog.iter().map(|p| p.name.as_str()).collect();
+        return Err(format!(
+            "selection '{}' › '{}' names a remote profile — remote profiles cannot run locally. Available local profiles: {}",
+            selection.profile,
+            selection.agent,
+            available.join(", ")
+        ));
+    }
+    let available_profiles: Vec<&str> = catalog.iter().map(|p| p.name.as_str()).collect();
+    let Some(profile) = catalog.profile(&selection.profile) else {
+        return Err(format!(
+            "selection '{}' › '{}': unknown profile '{}'. Available profiles: {}",
+            selection.profile,
+            selection.agent,
+            selection.profile,
+            available_profiles.join(", ")
+        ));
+    };
+    let Some(agent_index) = profile
+        .agents
+        .iter()
+        .position(|a| a.main.name == selection.agent)
+    else {
+        let available_agents: Vec<&str> = profile
+            .agents
+            .iter()
+            .map(|a| a.main.name.as_str())
+            .collect();
+        return Err(format!(
+            "selection '{}' › '{}': profile '{}' has no agent '{}'. Available agents: {}",
+            selection.profile,
+            selection.agent,
+            profile.name,
+            selection.agent,
+            available_agents.join(", ")
+        ));
+    };
+    Ok(Bound::new(Arc::clone(profile), agent_index))
+}
+
 /// Build one independent session and spawn its controller loop.
 ///
-/// `resume`: when `Some(id)`, adopt an existing persisted conversation
-/// (sticky-session reconnect); when `None`, mint a fresh one. Either way the
-/// conversation is initialised **synchronously** before the controller loop
-/// spawns, so [`Session::conversation_id`] is immediately valid.
+/// [`SessionStart::Resume`] adopts an existing persisted conversation
+/// (sticky-session reconnect); [`SessionStart::Fresh`] and
+/// [`SessionStart::FreshAt`] mint a fresh one. Either way the conversation is
+/// initialised **synchronously** before the controller loop spawns, so
+/// [`Session::conversation_id`] is immediately valid.
 ///
 /// Every session reads a **fresh** config for its cwd, exactly like `/new`
 /// (spec §6.7), so a new web tab sees edits saved since boot and a resumed
@@ -107,7 +208,11 @@ pub struct Session {
 /// Resume adopts the saved cwd (persisted on the conversation at mint time);
 /// fresh sessions inherit the boot `current_dir()`. `set_session_cwd` runs
 /// *before* the agent build — the tools and the prompt snapshot it then.
-pub fn create_session(deps: &SessionDeps, resume: Option<Uuid>) -> Result<Session> {
+pub fn create_session(deps: &SessionDeps, start: SessionStart<'_>) -> Result<Session> {
+    let resume = match start {
+        SessionStart::Fresh | SessionStart::FreshAt(_) => None,
+        SessionStart::Resume(id) => Some(id),
+    };
     // Per-session Model. Storage (if any) is shared — it writes distinct
     // files per conversation id.
     let state_manager = StateManager::new_arc_for_session(
@@ -133,14 +238,21 @@ pub fn create_session(deps: &SessionDeps, resume: Option<Uuid>) -> Result<Sessio
     state_manager.set_session_cwd(session_cwd.clone());
 
     let todo_tool = TodoTool::new(state_manager.clone());
-    let start = deps
+    let start_bound = deps
         .config
         .catalog
         .start_bound(deps.profile_pin.as_deref())
         .map_err(anyhow::Error::msg)?;
+    let fresh_at_bound = match start {
+        SessionStart::FreshAt(selection) => Some(
+            resolve_fresh_selection(&deps.config.catalog, deps.profile_pin.as_deref(), selection)
+                .map_err(anyhow::Error::msg)?,
+        ),
+        SessionStart::Fresh | SessionStart::Resume(_) => None,
+    };
     let mut ctx = RebuildContext {
         config: Arc::clone(&deps.config),
-        bound: start,
+        bound: fresh_at_bound.as_ref().cloned().unwrap_or(start_bound),
         mcp_handles: deps.mcp_handles.clone(),
         shell_kind: deps.shell_kind.clone(),
         skills: deps.skills.clone(),
@@ -153,27 +265,42 @@ pub fn create_session(deps: &SessionDeps, resume: Option<Uuid>) -> Result<Sessio
     // emitted after the conversation exists — a load would replace them.
     let mut messages = reload_session_config(&mut ctx, &state_manager, &session_cwd);
 
-    // Bind: a fresh session starts on the default (or pinned) profile's
-    // first agent; a resumed one re-binds to its saved `(profile, agent)`.
-    let saved = resume
-        .and_then(|id| state_manager.peek_conversation_selection(id).ok())
-        .flatten();
-    let nonempty = |s: &str| (!s.is_empty()).then(|| s.to_string());
-    let saved_profile = saved.as_ref().and_then(|s| nonempty(&s.profile));
-    let saved_agent = saved.as_ref().and_then(|s| nonempty(&s.agent));
-    let empty_overrides = std::collections::BTreeMap::new();
-    let (bound, warnings) = crate::selection::resolve_saved_selection(
-        &ctx.config.catalog,
-        &ctx.config.registry,
-        saved_profile.as_deref(),
-        saved_agent.as_deref(),
-        saved
-            .as_ref()
-            .map_or(&empty_overrides, |s| &s.subagent_models),
-        deps.profile_pin.as_deref(),
-    );
-    ctx.bound = bound;
-    messages.extend(warnings);
+    if let Some(requested) = fresh_at_bound.as_ref() {
+        // FreshAt is strict: the reload may re-resolve against a shadowing
+        // repo catalog and fall back — refuse instead of silently defaulting.
+        if !ctx.bound.same_pair(requested) {
+            return Err(anyhow::anyhow!(
+                "selection '{}' › '{}' is not available after reloading the config for this tree \
+                 (resolved to '{}' › '{}'); refusing to fall back",
+                requested.profile.name,
+                requested.agent().main.name,
+                ctx.bound.profile.name,
+                ctx.bound.agent().main.name
+            ));
+        }
+    } else {
+        // Bind: a fresh session starts on the default (or pinned) profile's
+        // first agent; a resumed one re-binds to its saved `(profile, agent)`.
+        let saved = resume
+            .and_then(|id| state_manager.peek_conversation_selection(id).ok())
+            .flatten();
+        let nonempty = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        let saved_profile = saved.as_ref().and_then(|s| nonempty(&s.profile));
+        let saved_agent = saved.as_ref().and_then(|s| nonempty(&s.agent));
+        let empty_overrides = std::collections::BTreeMap::new();
+        let (bound, warnings) = crate::selection::resolve_saved_selection(
+            &ctx.config.catalog,
+            &ctx.config.registry,
+            saved_profile.as_deref(),
+            saved_agent.as_deref(),
+            saved
+                .as_ref()
+                .map_or(&empty_overrides, |s| &s.subagent_models),
+            deps.profile_pin.as_deref(),
+        );
+        ctx.bound = bound;
+        messages.extend(warnings);
+    }
     state_manager.set_profile_pinned(deps.profile_pin.is_some());
     crate::publish_bound(&state_manager, &ctx.bound);
 
@@ -401,7 +528,8 @@ mod tests {
         // We can't chdir the test process, but we can show the resolve
         // picks the saved cwd, not the SM's seed (= process cwd).
         let deps = test_deps(Some(storage.clone()));
-        let session = create_session(&deps, Some(saved_id)).expect("create_session");
+        let session =
+            create_session(&deps, SessionStart::Resume(saved_id)).expect("create_session");
 
         assert_eq!(
             session.state_manager.session_cwd(),
@@ -430,7 +558,7 @@ mod tests {
     async fn create_session_fresh_uses_boot_cwd() {
         let storage: Arc<dyn ConversationStorage> = Arc::new(InMemoryStorage::default());
         let deps = test_deps(Some(storage.clone()));
-        let session = create_session(&deps, None).expect("create_session");
+        let session = create_session(&deps, SessionStart::Fresh).expect("create_session");
 
         assert_eq!(
             session.state_manager.session_cwd(),
@@ -478,7 +606,8 @@ mod tests {
         storage.save(&saved).expect("save conversation");
 
         let deps = test_deps(Some(storage.clone()));
-        let session = create_session(&deps, Some(saved_id)).expect("create_session");
+        let session =
+            create_session(&deps, SessionStart::Resume(saved_id)).expect("create_session");
 
         assert_eq!(
             session.state_manager.session_cwd(),
@@ -493,13 +622,13 @@ mod tests {
     async fn create_session_stamps_profile_pin() {
         let mut deps = test_deps(Some(Arc::new(InMemoryStorage::default())));
         deps.profile_pin = Some("dev".to_string());
-        let session = create_session(&deps, None).expect("create_session");
+        let session = create_session(&deps, SessionStart::Fresh).expect("create_session");
         let wire = serde_json::to_value(session.state_manager.get_state()).unwrap();
         assert_eq!(wire["profile_pinned"], true);
         assert_eq!(wire["settings_available"], false);
 
         let unpinned = test_deps(Some(Arc::new(InMemoryStorage::default())));
-        let session = create_session(&unpinned, None).expect("create_session");
+        let session = create_session(&unpinned, SessionStart::Fresh).expect("create_session");
         assert!(!session.state_manager.get_state().profile_pinned);
     }
 
@@ -511,7 +640,7 @@ mod tests {
         let deps = test_deps(Some(Arc::new(InMemoryStorage::default())));
         let mut rx = deps.turn_ends.subscribe();
 
-        let session = create_session(&deps, None).expect("create_session");
+        let session = create_session(&deps, SessionStart::Fresh).expect("create_session");
         let convo = session.conversation_id;
         session
             .state_manager
@@ -532,7 +661,7 @@ mod tests {
         assert_eq!(ev.source, crate::notify::TurnSource::User);
 
         // Process-wide: a second session publishes to the same rx.
-        let session2 = create_session(&deps, None).expect("second session");
+        let session2 = create_session(&deps, SessionStart::Fresh).expect("second session");
         session2
             .state_manager
             .begin_turn(crate::notify::TurnSource::User);

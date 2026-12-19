@@ -94,6 +94,21 @@ name = "install_render_tests"
 path = "tests/install_render_tests.rs"
 required-features = ["host"]
 
+# `peakbot run` one-shot contract (NIGERO T1). The module under test,
+# `src/run.rs`, is host-only by design, so the target is host-gated.
+[[test]]
+name = "run_mode"
+path = "tests/run_mode.rs"
+required-features = ["host"]
+
+# DRIVER / SESSION slice of T1: `run_one_prompt` + `TurnEnding`,
+# `SessionStart`, `Session::shutdown`, `UiAction::SendPrompt`. Same
+# host gating — every seam under test lives behind the `host` feature.
+[[test]]
+name = "run_mode_driver"
+path = "tests/run_mode_driver.rs"
+required-features = ["host"]
+
 # Local core contract: the `embed::LocalCore` boot/serve
 # surface, the full `/ws` chat turn, and the shared `boot::web_boot` fn. The
 # body is `#[cfg(not(feature = "host"))]` — the self dev-dependency

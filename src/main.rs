@@ -1,7 +1,7 @@
 //! PeakBot entry point
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use peakbot::arena_cap;
 use peakbot::boot::{WebBoot, WebSession};
 use peakbot::config::resolve::{LoadError, ParseCtx, Source};
@@ -24,14 +24,43 @@ enum Mode {
     Web,
     Tui,
     Stdio,
+    Run,
 }
 
-/// The two installer verbs (plan §E.12). `args_conflicts_with_subcommands = true`
+impl Mode {
+    /// Whether this mode's stdout is a machine channel — logs go to stderr.
+    fn logs_to_stderr(self) -> bool {
+        matches!(self, Mode::Stdio | Mode::Run)
+    }
+}
+
+/// Arguments of the one-shot `peakbot run` verb. The prompt comes from
+/// `--prompt` when present, otherwise stdin; stdout carries exactly one JSON
+/// result line.
+#[derive(Debug, Clone, Args)]
+struct RunArgs {
+    /// Pin a global profile (repo profiles are ignored), like the top-level
+    /// `--profile`.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
+
+    /// Select an agent inside the chosen profile (default: the first).
+    #[arg(long, value_name = "NAME")]
+    agent: Option<String>,
+
+    /// Literal prompt text. When absent, the prompt is read from stdin.
+    #[arg(short = 'c', long = "prompt", value_name = "TEXT")]
+    prompt: Option<String>,
+}
+
+/// The installer verbs (plan §E.12). `args_conflicts_with_subcommands = true`
 /// on `Cli` rejects `peakbot --tui install` at the clap boundary — the only way
 /// to make an "install vs. web UI" decision impossible is to make clap refuse to
 /// parse it.
 #[derive(Debug, Clone, Subcommand)]
 enum Command {
+    /// Run one prompt as a one-shot session; writes one JSON result to stdout.
+    Run(RunArgs),
     /// Copy this binary into your per-user application directory.
     Install,
     /// Manage the start-at-login service for this user.
@@ -160,12 +189,23 @@ struct Cli {
 
 impl Cli {
     fn mode(&self) -> Mode {
-        if self.tui {
+        if matches!(&self.command, Some(Command::Run(_))) {
+            Mode::Run
+        } else if self.tui {
             Mode::Tui
         } else if self.stdio {
             Mode::Stdio
         } else {
             Mode::Web
+        }
+    }
+
+    /// The profile pin this invocation binds: `run --profile` in Run mode,
+    /// the top-level `--profile` everywhere else.
+    fn effective_pin(&self) -> Option<String> {
+        match &self.command {
+            Some(Command::Run(args)) => args.profile.clone(),
+            _ => self.profile.clone(),
         }
     }
 }
@@ -210,12 +250,13 @@ const CANNOT_START_WITH_FILE: &str = "PeakBot cannot start with this file. Fix i
      or keep using PeakBot 0.23 with it.";
 
 /// Print `lines` on stderr and exit 1 — boot's hard-error path (spec §6.9).
+/// Run mode is a machine contract: its setup failures are exit 2.
 /// Exits directly so no extra `Error: …` line follows the exact copy.
-fn exit_with(lines: &[String]) -> ! {
+fn exit_with(mode: Mode, lines: &[String]) -> ! {
     for line in lines {
         eprintln!("{line}");
     }
-    std::process::exit(1);
+    std::process::exit(if mode == Mode::Run { 2 } else { 1 });
 }
 
 /// The locked refusal for a relay-only config in a mode that needs a local
@@ -224,7 +265,7 @@ const RELAY_ONLY_REFUSAL: &str = "every profile in config.yaml is a remote profi
 
 /// The ONE CLI decision for a config whose home is a remote profile:
 /// `Some(message)` ⇒ exit with the message (printed, status 1); `None` ⇒
-/// continue. Refuses exactly when the mode is TUI or stdio, the `--profile`
+/// continue. Refuses exactly when the mode is TUI, stdio, or run, the `--profile`
 /// pin is absent, and the home is remote — web mode always continues, and a
 /// pin already names a local profile (`start_bound` refuses a relay-only
 /// pin earlier). A cloud-only config (no home at all) is not refused.
@@ -233,7 +274,7 @@ fn relay_only_refusal(
     pin: Option<&str>,
     home: &Option<peakbot::config::resolve::Home>,
 ) -> Option<&'static str> {
-    let terminal = matches!(mode, Mode::Tui | Mode::Stdio);
+    let terminal = matches!(mode, Mode::Tui | Mode::Stdio | Mode::Run);
     (terminal && pin.is_none() && matches!(home, Some(peakbot::config::resolve::Home::Remote(_))))
         .then_some(RELAY_ONLY_REFUSAL)
 }
@@ -440,6 +481,9 @@ fn set_web_token(doc: &mut serde_yaml::Value, token: &str) -> Option<()> {
 /// errors are propagated as `Err` so the caller can exit non-zero.
 async fn run_subcommand(cmd: Command, cli: &Cli) -> Result<()> {
     match cmd {
+        Command::Run(_) => unreachable!(
+            "`peakbot run` needs the normal config/MCP boot path, not early subcommand dispatch"
+        ),
         Command::Install => {
             let outcome = install_binary().map_err(|e| anyhow::anyhow!("install failed: {e}"))?;
             print_install_result(&outcome);
@@ -549,11 +593,13 @@ fn main() -> Result<()> {
     // and return before the tracing subscriber exists, exactly as it did
     // before the runtime conversion, so these verbs stay silent on the log
     // channel.
-    if let Some(cmd) = cli.command.clone() {
+    if let Some(cmd) = cli.command.clone()
+        && !matches!(cmd, Command::Run(_))
+    {
         return rt.block_on(run_subcommand(cmd, &cli));
     }
 
-    if mode == Mode::Stdio {
+    if mode.logs_to_stderr() {
         log_subscriber(std::io::stderr, mode).init();
     } else {
         log_subscriber(std::io::stdout, mode).init();
@@ -564,13 +610,24 @@ fn main() -> Result<()> {
     // log at debug; `Unsupported` is silent.
     arena_cap.report();
 
-    rt.block_on(run(cli))
+    // Run's exit code returns out of `run()` after its session deps and MCP
+    // handles have dropped; only then may main exit the process.
+    match rt.block_on(run(cli)) {
+        Ok(0) => Ok(()),
+        Ok(code) => std::process::exit(code),
+        Err(e) if mode == Mode::Run => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Async boot body. Runs on the Tokio runtime created by fn main().
 /// Called exactly once via `rt.block_on(run(cli))`.
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli) -> Result<i32> {
     let mode = cli.mode();
+    let effective_pin = cli.effective_pin();
 
     // Arm the `PEAKBOT_SNIFF` debug log before any client exists, so no LLM
     // call can slip past it. Off unless the env var names a path.
@@ -591,14 +648,14 @@ async fn run(cli: Cli) -> Result<()> {
     let windowed_web = mode == Mode::Web && peakbot::ui::web::windowed_session();
     let (boot_notices, migrate_error) = match auto_migrate(
         &config_dir,
-        cli.profile.is_none().then_some(boot_cwd.as_path()),
+        effective_pin.is_none().then_some(boot_cwd.as_path()),
     ) {
         Ok(outcome) => (outcome.notices(), None),
         Err(e) if windowed_web && e.file == ConfigFileKind::Global => {
             eprintln!("{e}");
             (Vec::new(), Some(e.to_string()))
         }
-        Err(e) => exit_with(&[e.to_string(), CANNOT_START_WITH_FILE.to_string()]),
+        Err(e) => exit_with(mode, &[e.to_string(), CANNOT_START_WITH_FILE.to_string()]),
     };
     for notice in &boot_notices {
         eprintln!("{notice}");
@@ -610,7 +667,9 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(migrate_error) = migrate_error {
         let web = web_facts(&cli, &config_dir, &boot_cwd, None)?;
         let migrate_error = Some(migrate_error);
-        return run_web(web, WebSession::NeedsSetup { migrate_error }).await;
+        return run_web(web, WebSession::NeedsSetup { migrate_error })
+            .await
+            .map(|()| 0);
     }
 
     // Load skills relative to the boot cwd (an allowed mint-site read of the
@@ -622,7 +681,7 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     // A pin names a global profile, so repo files are ignored under it.
-    let repo_mode = if cli.profile.is_some() {
+    let repo_mode = if effective_pin.is_some() {
         RepoMode::Ignore
     } else {
         RepoMode::Include
@@ -638,7 +697,7 @@ async fn run(cli: Cli) -> Result<()> {
     let repo_config_path = boot_cwd.join(".peakbot").join("config.yaml");
     let allow_cloud_first = peakbot::boot::cloud_first_allowed(
         mode == Mode::Web,
-        cli.profile.is_some(),
+        effective_pin.is_some(),
         repo_config_path.exists(),
     );
     let config = match peakbot::boot::load_config_cloud_first(
@@ -660,38 +719,74 @@ async fn run(cli: Cli) -> Result<()> {
                         migrate_error: None,
                     },
                 )
-                .await;
+                .await
+                .map(|()| 0);
             }
             print_config_not_found_message(&path);
             anyhow::bail!("No config file found. See instructions above.");
         }
         // Only reachable if the file changed after step 0.
-        Err(LoadError::Legacy(path)) => exit_with(&[format!(
-            "{}: {}",
-            path.display(),
-            peakbot::config::resolve::L1_MESSAGE
-        )]),
-        Err(LoadError::Invalid(errors)) => {
-            exit_with(&render_config_errors(&errors, &global_path, &repo_path))
+        Err(LoadError::Legacy(path)) => exit_with(
+            mode,
+            &[format!(
+                "{}: {}",
+                path.display(),
+                peakbot::config::resolve::L1_MESSAGE
+            )],
+        ),
+        Err(LoadError::Invalid(errors)) => exit_with(
+            mode,
+            &render_config_errors(&errors, &global_path, &repo_path),
+        ),
+        Err(LoadError::Io(path, e)) => {
+            exit_with(mode, &[format!("cannot read {}: {e}", path.display())])
         }
-        Err(LoadError::Io(path, e)) => exit_with(&[format!("cannot read {}: {e}", path.display())]),
     };
     for warning in &config.warnings {
         eprintln!("warning: {warning}");
     }
-    // A relay-only config has no local profile to bind: TUI and stdio
+    // A relay-only config has no local profile to bind: TUI, stdio and run
     // refuse it at the boundary — web is exactly where it belongs.
     let home = config.catalog.home();
-    if let Some(message) = relay_only_refusal(mode, cli.profile.as_deref(), &home) {
-        exit_with(&[message.to_string()]);
+    if let Some(message) = relay_only_refusal(mode, effective_pin.as_deref(), &home) {
+        exit_with(mode, &[message.to_string()]);
     }
     // Validate the pin here, at the boundary, so a bad `--profile` gets the
     // plain one-line exit before any MCP server starts.
-    if let Some(pin) = cli.profile.as_deref()
+    if let Some(pin) = effective_pin.as_deref()
         && let Err(message) = config.catalog.start_bound(Some(pin))
     {
-        exit_with(&[message]);
+        exit_with(mode, &[message]);
     }
+
+    // One-shot run: resolve the selection and the prompt before any MCP
+    // subprocess starts — both are usage errors (exit 2, stderr only).
+    let run_input = if mode == Mode::Run {
+        let Some(Command::Run(args)) = &cli.command else {
+            unreachable!("Mode::Run is selected only by Command::Run");
+        };
+        let selection = match peakbot::run::resolve_selection(
+            &config.catalog,
+            effective_pin.as_deref(),
+            args.agent.as_deref(),
+        ) {
+            Ok(selection) => selection,
+            Err(message) => {
+                eprintln!("{message}");
+                return Ok(2);
+            }
+        };
+        let prompt = match read_run_prompt(args.prompt.as_deref()).await {
+            Ok(prompt) => prompt,
+            Err(message) => {
+                eprintln!("{message}");
+                return Ok(2);
+            }
+        };
+        Some((selection, prompt))
+    } else {
+        None
+    };
 
     // Boot-only: every HTTP client built from here on inherits these.
     peakbot::http::init_timeouts(config.general.http.clone());
@@ -720,7 +815,7 @@ async fn run(cli: Cli) -> Result<()> {
         mcp_handles,
         boot_notices,
         shell_kind,
-        cli.profile.clone(),
+        effective_pin,
     );
 
     use peakbot::ui::{ReplUi, StdioUi, build_models_snapshot};
@@ -731,11 +826,47 @@ async fn run(cli: Cli) -> Result<()> {
     if mode == Mode::Web {
         let general_web = &session_deps.config.general.web;
         let web = web_facts(&cli, &config_dir, &boot_cwd, Some(general_web))?;
-        return run_web(web, WebSession::Ready(session_deps)).await;
+        return run_web(web, WebSession::Ready(session_deps))
+            .await
+            .map(|()| 0);
+    }
+
+    if mode == Mode::Run {
+        let Some((selection, prompt)) = run_input else {
+            unreachable!("Run input was resolved before MCP boot");
+        };
+        // Subscribe before the session exists so no turn-end event can be
+        // missed between session creation and the driver's first recv.
+        let mut turn_rx = session_deps.turn_ends.subscribe();
+        let session = peakbot::create_session(
+            &session_deps,
+            peakbot::session::SessionStart::FreshAt(&selection),
+        )?;
+        let conversation_id = session.conversation_id;
+        let state_manager = session.state_manager.clone();
+        let ending = peakbot::run::run_one_prompt(
+            &state_manager,
+            &session.action_sender,
+            &mut turn_rx,
+            conversation_id,
+            prompt,
+            peakbot::run::shutdown_signal(),
+        )
+        .await;
+        session.shutdown().await?;
+        let result = peakbot::run::build_result(&state_manager, conversation_id, ending);
+        {
+            let mut out = std::io::stdout().lock();
+            if let Err(e) = peakbot::run::write_result(&result, &mut out) {
+                eprintln!("error: failed to write result to stdout: {e}");
+                return Ok(2);
+            }
+        }
+        return Ok(peakbot::run::exit_code(&result.outcome));
     }
 
     // Single session for the TUI / stdio Views.
-    let session = peakbot::create_session(&session_deps, None)?;
+    let session = peakbot::create_session(&session_deps, peakbot::session::SessionStart::Fresh)?;
     let state_manager = session.state_manager.clone();
     let action_sender = session.action_sender.clone();
     let boot_alias = session.model_alias.clone();
@@ -770,7 +901,27 @@ async fn run(cli: Cli) -> Result<()> {
     // PTY children — the clean teardown path (see session::Session).
     drop(session);
 
-    Ok(())
+    Ok(0)
+}
+
+/// Read the one-shot prompt: `--prompt` verbatim without touching stdin,
+/// otherwise stdin to EOF as strict UTF-8; then trim-empty validation.
+async fn read_run_prompt(flag: Option<&str>) -> std::result::Result<String, String> {
+    let raw = match flag {
+        Some(text) => text.to_string(),
+        None => {
+            use tokio::io::AsyncReadExt;
+            let mut bytes = Vec::new();
+            let mut stdin = tokio::io::stdin();
+            stdin
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| format!("cannot read prompt from stdin: {e}"))?;
+            String::from_utf8(bytes)
+                .map_err(|_| "prompt on stdin is not valid UTF-8".to_string())?
+        }
+    };
+    peakbot::run::validate_prompt(&raw)
 }
 
 /// Bind, token and TLS for the web UI (spec §8.4): CLI flags first, then
@@ -886,7 +1037,7 @@ fn log_filter(env: Option<&str>, mode: Mode) -> String {
     match (env, mode) {
         (Some(directives), _) => directives.to_string(),
         (None, Mode::Tui) => "error".to_string(),
-        (None, Mode::Web | Mode::Stdio) => "error,peakbot=warn".to_string(),
+        (None, Mode::Web | Mode::Stdio | Mode::Run) => "error,peakbot=warn".to_string(),
     }
 }
 
@@ -1432,7 +1583,7 @@ mod tests {
 
     #[test]
     fn log_filter_passes_rust_log_through_verbatim() {
-        for mode in [Mode::Web, Mode::Tui, Mode::Stdio] {
+        for mode in [Mode::Web, Mode::Tui, Mode::Stdio, Mode::Run] {
             assert_eq!(log_filter(Some("peakbot=debug"), mode), "peakbot=debug");
             assert_eq!(log_filter(Some(""), mode), "");
         }
@@ -1502,6 +1653,145 @@ mod tests {
         assert!(
             out.status.success(),
             "logging panicked on a dead writer/stderr: {stdout}"
+        );
+    }
+    // ── NIGERO T1 (CLI slice) — the `peakbot run` contract. ─────────
+    //
+    // These are RED by construction: `RunArgs`, `Command::Run`,
+    // `Mode::Run`, `Cli::effective_pin` and `Mode::logs_to_stderr` do not
+    // exist until the wiring task (T8) lands. Each failure name reads as
+    // the bug it would catch. No test here spawns the binary or talks to
+    // a provider — the parse boundary, the pin, the log filter and the
+    // relay refusal are all pure functions of `Cli` state.
+
+    /// Unwrap the `Command::Run(args)` variant; anything else is the bug.
+    fn run_args_of(cli: Cli) -> RunArgs {
+        match cli.command {
+            Some(Command::Run(args)) => args,
+            other => panic!("expected Command::Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_run_subcommand_parses_with_no_flags() {
+        // Bare `peakbot run` is valid at the parse boundary; the prompt
+        // arrives on stdin and every selection default applies later.
+        let args = run_args_of(parse(&["run"]).unwrap());
+        assert_eq!(args.profile, None);
+        assert_eq!(args.agent, None);
+        assert_eq!(args.prompt, None);
+    }
+
+    #[test]
+    fn cli_run_accepts_short_prompt_flag() {
+        let args = run_args_of(parse(&["run", "-c", "Summarise notes.md"]).unwrap());
+        assert_eq!(args.prompt.as_deref(), Some("Summarise notes.md"));
+    }
+
+    #[test]
+    fn cli_run_accepts_long_prompt_flag() {
+        let args = run_args_of(parse(&["run", "--prompt", "go"]).unwrap());
+        assert_eq!(args.prompt.as_deref(), Some("go"));
+    }
+
+    #[test]
+    fn cli_run_prompt_flag_requires_a_value() {
+        // `-c`/`--prompt` with no value is a clap error, not an empty prompt.
+        assert!(parse(&["run", "-c"]).is_err());
+        assert!(parse(&["run", "--prompt"]).is_err());
+    }
+
+    #[test]
+    fn cli_run_accepts_profile_and_agent_flags() {
+        let args =
+            run_args_of(parse(&["run", "--profile", "pentest", "--agent", "recon"]).unwrap());
+        assert_eq!(args.profile.as_deref(), Some("pentest"));
+        assert_eq!(args.agent.as_deref(), Some("recon"));
+    }
+
+    #[test]
+    fn cli_run_subcommand_selects_run_mode() {
+        assert_eq!(parse(&["run"]).unwrap().mode(), Mode::Run);
+    }
+
+    #[test]
+    fn cli_run_subcommand_is_exempt_from_early_subcommand_dispatch() {
+        // `install`/`service`/`vectors` dispatch BEFORE config load; Run
+        // must instead follow normal boot (migration, config, MCP, driver).
+        // `main()` keys that exemption off exactly this (command, mode)
+        // pairing — assert it here so the wiring cannot drift apart.
+        let cli = parse(&["run", "--profile", "p"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Run(_))));
+        assert_eq!(cli.mode(), Mode::Run);
+    }
+
+    #[test]
+    fn cli_run_conflicts_with_frontend_flags() {
+        // `args_conflicts_with_subcommands = true`: `peakbot --tui run` is
+        // a clap error, not a coin flip (plan §2).
+        assert!(parse(&["--tui", "run"]).is_err());
+        assert!(parse(&["--stdio", "run"]).is_err());
+        assert!(parse(&["--web", "run"]).is_err());
+    }
+
+    #[test]
+    fn cli_run_conflicts_with_web_options_and_top_level_profile() {
+        // RunArgs carries its own --profile; the top-level one cannot ride
+        // along with the subcommand.
+        assert!(parse(&["run", "--bind", "127.0.0.1:7823"]).is_err());
+        assert!(parse(&["--token", "secret", "run"]).is_err());
+        assert!(parse(&["--tls", "run"]).is_err());
+        assert!(parse(&["--profile", "top", "run"]).is_err());
+    }
+
+    #[test]
+    fn effective_pin_in_run_mode_uses_the_run_profile() {
+        let cli = parse(&["run", "--profile", "pentest"]).unwrap();
+        assert_eq!(cli.effective_pin().as_deref(), Some("pentest"));
+    }
+
+    #[test]
+    fn effective_pin_keeps_top_level_pin_for_non_run_modes() {
+        let cli = parse(&["--profile", "dev"]).unwrap();
+        assert_eq!(cli.effective_pin().as_deref(), Some("dev"));
+        let cli = parse(&["--tui", "--profile", "dev"]).unwrap();
+        assert_eq!(cli.effective_pin().as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn effective_pin_is_none_without_any_profile_flag() {
+        assert!(parse(&["run"]).unwrap().effective_pin().is_none());
+        assert!(parse(&[]).unwrap().effective_pin().is_none());
+    }
+
+    #[test]
+    fn run_mode_uses_the_stdio_style_default_log_filter() {
+        // Run's stdout carries exactly ONE JSON result line; logs go to
+        // stderr under the stdio default (plan §2 / §5).
+        assert_eq!(log_filter(None, Mode::Run), "error,peakbot=warn");
+    }
+
+    #[test]
+    fn run_mode_logs_to_stderr_like_stdio() {
+        assert!(Mode::Run.logs_to_stderr());
+        assert!(Mode::Stdio.logs_to_stderr());
+        assert!(!Mode::Web.logs_to_stderr());
+        assert!(!Mode::Tui.logs_to_stderr());
+    }
+
+    #[test]
+    fn run_mode_refuses_relay_only_config_with_the_locked_string() {
+        // Run is terminal-like: a relay-only config has no local profile to
+        // bind, so it refuses exactly like TUI/stdio; a pin continues.
+        let home = relay_only_home();
+        assert_eq!(
+            relay_only_refusal(Mode::Run, None, &home),
+            Some(RELAY_ONLY_REFUSAL)
+        );
+        assert_eq!(
+            relay_only_refusal(Mode::Run, Some("dev"), &home),
+            None,
+            "a pinned run names a local profile — start_bound refuses a bad pin earlier"
         );
     }
 }

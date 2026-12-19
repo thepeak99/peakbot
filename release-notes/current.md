@@ -4,6 +4,10 @@ This file is the working draft for the next release. When a version is tagged, t
 
 ## Changes
 
+### Features
+
+- **`peakbot run` one-shot mode.** Run a single prompt as a fresh conversation and get a machine-readable result: `peakbot run [--profile NAME] [--agent NAME] [-c|--prompt TEXT]`. The prompt is read from stdin by default (use `-c`/`--prompt` to keep it out of the command line). The run writes exactly one JSON line to stdout — version, conversation ID, cumulative tokens and cost across the whole run, and an outcome with the response or error — with all logs on stderr. Exit codes: `0` ok, `1` turn error, `2` usage/config error, `3` stopped by Ctrl+C or SIGTERM. The conversation is saved like any other; host edition only.
+
 ### Internal
 
 - **Opt-in turn-end push forwarder (server-side).** `push: true` inside `general.cloud` (default false, boot-only, no Settings UI) forwards one generic, content-free `POST /push/notify` ping per real turn end — timing only: no answer, title, outcome, conversation, timestamp or event id crosses the boundary. Bearer session auth, Active-session only, 5 s whole-send budget, any 2xx, no retry, best-effort (a failure never delays or fails a turn). Independent of the local `general.notifications` SSE feed: the turn-end channel is always built at boot and the feed's 404 gate is the config, not the channel. Off ⇒ zero turn-timing requests, for privacy and bandwidth. Runtime/deploy dependency: the relay's `/push/notify` route lands with PR #526 (still open); the client has no code dependency on it.
