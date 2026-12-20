@@ -1023,6 +1023,7 @@ fn cloud_store(
         &keyring::OsProbe,
         &cloud.relay.origin_without_slash(),
         &cloud_state_dir()?,
+        keyring::HAS_PERSISTENT_OS_KEYRING,
     );
     if let Some(w) = probed.warning {
         eprintln!("{w}");
