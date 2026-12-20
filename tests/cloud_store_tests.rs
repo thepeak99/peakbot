@@ -3,7 +3,8 @@
 //! Interfaces under test (skeleton in `src/cloud/store.rs`, `keyring.rs`):
 //!   `SeedStore` (trait), `MemSeedStore`, `Seed`, `SessionToken`,
 //!   `PublicState` (genesis pin + chain cache), `wipe_all`,
-//!   host-only: `FileSeedStore` (0600 fallback), `probe(&dyn KeyringProbe,..)`.
+//!   host-only: `FileSeedStore` (0600 fallback),
+//!   `probe(&dyn KeyringProbe, .., has_persistent_os_keyring)`.
 //!
 //! The real OS keyring is NEVER touched: availability is mocked through the
 //! `KeyringProbe` trait. No test prints or asserts on secret values in a
@@ -14,6 +15,8 @@
 //!   secrets_debug_is_redacted         §C `Debug` redacted, no leak
 //!   file_store_*  (host, unix)        §C 0600 file fallback, atomic, refuse loose mode
 //!   probe_*       (host)              §C one-time choice + the one warning
+//!   probe_forces_the_file_store_*     §C false boolean ⇒ probe skipped, file forced
+//!   has_persistent_os_keyring_*       §C the locked OS allowlist (macOS/Win/Linux/FreeBSD/OpenBSD)
 //!   public_state_*                    §C genesis/chain files, 0600, atomic, slug dir
 //!   wipe_all_*                        §C/§G.6 logout wipe: seed+token+chain+pin
 
@@ -254,6 +257,47 @@ mod host {
         store.wipe().expect("second wipe is Ok");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn file_store_seed_and_token_survive_in_a_new_instance_on_the_same_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tmp");
+        {
+            let store = FileSeedStore::new(dir.path());
+            store.store_seed(&seed(0xab)).expect("store seed");
+            store.store_token(&token("tok-abc")).expect("store token");
+        }
+        // A fresh instance on the same dir stands in for a restarted process
+        // (the Android file-fallback path): it must reload byte-identically.
+        let reopened = FileSeedStore::new(dir.path());
+        assert_eq!(
+            reopened
+                .load_seed()
+                .expect("load")
+                .expect("seed")
+                .as_bytes(),
+            &[0xabu8; 64],
+            "the seed survives across instances"
+        );
+        assert_eq!(
+            reopened
+                .load_token()
+                .expect("load")
+                .expect("token")
+                .as_str(),
+            "tok-abc"
+        );
+        assert_eq!(
+            std::fs::metadata(reopened.path())
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "still 0600 on disk"
+        );
+    }
+
     #[test]
     fn probe_falls_back_to_the_file_store_with_the_documented_warning() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -261,6 +305,7 @@ mod host {
             &Probe(Err("no Secret Service".into())),
             "https://relay.example.com",
             dir.path(),
+            true, // a persistent keyring exists; the probe still fails
         );
         assert_eq!(
             p.kind,
@@ -272,12 +317,12 @@ mod host {
             p.warning.as_deref(),
             Some(
                 format!(
-                    "⚠ no OS keyring (Secret Service unavailable); cloud identity stored in {} (0600)",
+                    "⚠ no persistent OS keyring; cloud identity stored in {} (0600)",
                     path.display()
                 )
                 .as_str()
             ),
-            "the one boot warning, naming the path"
+            "the neutral warning on the true+probe-error fallback too — one wording for both file paths"
         );
         // And the chosen store really is the file store.
         p.store
@@ -289,12 +334,82 @@ mod host {
     #[test]
     fn probe_uses_the_keyring_without_a_warning_when_available() {
         let dir = tempfile::tempdir().expect("tmp");
-        let p = probe(&Probe(Ok(())), "https://relay.example.com", dir.path());
+        let p = probe(
+            &Probe(Ok(())),
+            "https://relay.example.com",
+            dir.path(),
+            true,
+        );
         assert_eq!(p.kind, StoreKind::Keyring);
         assert!(p.warning.is_none(), "no warning on the happy path");
         assert!(
             !dir.path().join("secrets.json").exists(),
             "probing alone writes no fallback file"
+        );
+    }
+
+    /// The Android/Termux double: the mock keyring is volatile, so the probe
+    /// must not run AT ALL — calling it is the bug.
+    struct MustNotProbe;
+    impl KeyringProbe for MustNotProbe {
+        fn probe(&self) -> Result<(), String> {
+            panic!("the keyring probe must be skipped when the host has no persistent keyring")
+        }
+    }
+
+    #[test]
+    fn probe_forces_the_file_store_when_the_target_has_no_persistent_keyring() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let p = probe(
+            &MustNotProbe,
+            "https://relay.example.com",
+            dir.path(),
+            false,
+        );
+        assert_eq!(
+            p.kind,
+            StoreKind::File,
+            "no persistent keyring ⇒ the file store, probe never consulted"
+        );
+        let path = dir.path().join("secrets.json");
+        assert_eq!(
+            p.warning.as_deref(),
+            Some(
+                format!(
+                    "⚠ no persistent OS keyring; cloud identity stored in {} (0600)",
+                    path.display()
+                )
+                .as_str()
+            ),
+            "the neutral warning — names the fallback, not an OS error"
+        );
+        p.store
+            .store_seed(&seed(3))
+            .expect("store via the forced file store");
+        assert!(
+            path.exists(),
+            "the forced file store writes <dir>/secrets.json"
+        );
+    }
+
+    /// Locked allowlist: a native persistent keyring exists on macOS,
+    /// Windows, Linux, FreeBSD and OpenBSD ONLY. Android (and any other
+    /// target off the list) fails closed to file — non-Android alone is not
+    /// enough. `cfg!` encodes exactly the allowlist, so this holds on every
+    /// compile target, including unsupported future hosts.
+    #[test]
+    fn has_persistent_os_keyring_matches_the_locked_os_allowlist() {
+        let expected = cfg!(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+        ));
+        assert_eq!(
+            peakbot::cloud::keyring::HAS_PERSISTENT_OS_KEYRING,
+            expected,
+            "true only for the allowlisted hosts; Android + unsupported targets fail closed to file"
         );
     }
 }

@@ -25,6 +25,19 @@ use super::store::{Seed, SeedStore, SessionToken, write_atomic_0600};
 const SERVICE: &str = "peakbot";
 const SECRETS_FILE: &str = "secrets.json";
 
+/// true only on hosts with a native persistent keyring — the allowlist in
+/// the `keyring` target dependencies in Cargo.toml. Off-allowlist hosts
+/// (Android/Termux) compile the crate against a VOLATILE mock that probes
+/// OK yet forgets every secret, so the boot probe fails closed to file.
+#[cfg(feature = "host")]
+pub const HAS_PERSISTENT_OS_KEYRING: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+));
+
 /// `<dir>/secrets.json` — `{"seed_b64": …, "token": …}`. Created
 /// `O_CREAT|O_EXCL` mode 0600, written atomically (tmp + rename, 0600).
 /// On load: refuse if the mode is looser than 0600, with the fix in the
@@ -246,17 +259,29 @@ pub trait KeyringProbe {
 pub struct Probed {
     pub store: std::sync::Arc<dyn SeedStore>,
     pub kind: StoreKind,
-    /// `Some("⚠ no OS keyring (Secret Service unavailable); cloud identity
-    /// stored in <path> (0600)")` when the file fallback was chosen.
+    /// `Some("⚠ no persistent OS keyring; cloud identity stored in
+    /// <path> (0600)")` when the file store was chosen.
     pub warning: Option<String>,
 }
 
 #[cfg(feature = "host")]
 /// Probe the keyring through `probe`; unavailable ⇒ `FileSeedStore` in
 /// `dir` + the warning (never refuse: the headless server is the primary
-/// host use case).
-pub fn probe(probe: &dyn KeyringProbe, origin: &str, dir: &Path) -> Probed {
-    match probe.probe() {
+/// host use case). `has_persistent_os_keyring` false skips the OS probe
+/// entirely and goes straight to the file store.
+pub fn probe(
+    probe: &dyn KeyringProbe,
+    origin: &str,
+    dir: &Path,
+    has_persistent_os_keyring: bool,
+) -> Probed {
+    match if has_persistent_os_keyring {
+        probe.probe()
+    } else {
+        // Android/Termux: the mock keyring probes OK yet is volatile —
+        // consulting it at all would split-brain the identity.
+        Err("no persistent OS keyring on this target".to_string())
+    } {
         Ok(()) => Probed {
             store: Arc::new(KeyringSeedStore {
                 origin: origin.to_string(),
@@ -273,7 +298,7 @@ pub fn probe(probe: &dyn KeyringProbe, origin: &str, dir: &Path) -> Probed {
                 store: file,
                 kind: StoreKind::File,
                 warning: Some(format!(
-                    "⚠ no OS keyring (Secret Service unavailable); cloud identity stored in {} (0600)",
+                    "⚠ no persistent OS keyring; cloud identity stored in {} (0600)",
                     path.display()
                 )),
             }

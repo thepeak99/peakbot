@@ -293,7 +293,10 @@ keyring = { version = "=3.6.3", optional = true, default-features = false, featu
 dbus-secret-service = { version = "=4.1.0", optional = true, features = ["vendored"] }
 
 # Other unix (Android, iOS): no native backend feature, so keyring falls
-# back to its mock store and `cloud::keyring` still compiles (host feature on).
+# back to its mock store and `cloud::keyring` still compiles (host feature
+# on). The mock is volatile (probes OK, forgets every secret), so host boot
+# bypasses it: `keyring::HAS_PERSISTENT_OS_KEYRING` is false here and the
+# boot probe goes straight to the 0600 file store.
 [target.'cfg(not(any(target_os = "macos", windows, target_os = "linux", target_os = "freebsd", target_os = "openbsd")))'.dependencies]
 keyring = { version = "=3.6.3", optional = true, default-features = false }
 
