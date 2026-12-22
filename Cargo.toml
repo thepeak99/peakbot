@@ -9,7 +9,7 @@ default-members = ["."]
 
 [package]
 name = "peakbot"
-version = "0.31.1"
+version = "0.31.2"
 edition = "2024"
 
 [features]

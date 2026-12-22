@@ -2,7 +2,7 @@
 # workspace: one Cargo.lock, `--locked` everywhere.
 [package]
 name = "peakbot-mobile"
-version = "0.31.1"
+version = "0.31.2"
 edition = "2024"
 publish = false
 
